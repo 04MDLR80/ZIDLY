@@ -3,6 +3,7 @@
 !constraints.txt
 !app.py
 !final_modules.py
+!migrations.py
 !postgres_db.py
 !sales_module.py
 !templates/

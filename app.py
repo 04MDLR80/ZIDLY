@@ -37,6 +37,7 @@ from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
 from final_modules import decode_image
+from migrations import migrate as migrate_schema, status as migration_status
 
 ROOT = Path(__file__).resolve().parent
 INSTANCE = ROOT / 'instance'
@@ -45,7 +46,7 @@ DB_PATH = Path(os.getenv('ZIDLY_DB_PATH', INSTANCE / 'zidly.sqlite3'))
 DATABASE_URL = os.getenv('DATABASE_URL','').strip()
 if DATABASE_URL:
     import psycopg
-    from postgres_db import connect as pg_connect, initialize as pg_initialize, make_pool
+    from postgres_db import connect as pg_connect, make_pool
     from psycopg_pool import PoolTimeout
     INTEGRITY_ERRORS = (sqlite3.IntegrityError, psycopg.IntegrityError)
     DB_OPERATION_ERRORS = (sqlite3.Error, psycopg.Error, PoolTimeout)
@@ -142,103 +143,10 @@ except ValueError:
     privacy_enabled = False
 templates.env.globals['privacy_url'] = privacy_url if privacy_enabled else ''
 
-SCHEMA = '''
-PRAGMA foreign_keys=ON;
-CREATE TABLE IF NOT EXISTS users (
- id INTEGER PRIMARY KEY AUTOINCREMENT,
- name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
- password_hash TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('admin','merchant','customer')),
- created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS businesses (
- id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, slug TEXT UNIQUE NOT NULL,
- points_per_10mad INTEGER NOT NULL DEFAULT 1 CHECK(points_per_10mad BETWEEN 1 AND 100),
- active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS business_members (
- business_id INTEGER NOT NULL REFERENCES businesses(id),
- user_id INTEGER NOT NULL REFERENCES users(id),
- role TEXT NOT NULL CHECK(role IN ('owner','cashier')),
- PRIMARY KEY (business_id, user_id)
-);
-CREATE TABLE IF NOT EXISTS customers (
- id INTEGER PRIMARY KEY AUTOINCREMENT,
- business_id INTEGER NOT NULL REFERENCES businesses(id),
- name TEXT NOT NULL, phone TEXT,
- linked_user_id INTEGER REFERENCES users(id),
- card_code TEXT NOT NULL UNIQUE,
- claim_hash TEXT UNIQUE,
- points INTEGER NOT NULL DEFAULT 0 CHECK(points >= 0),
- lifetime_points INTEGER NOT NULL DEFAULT 0 CHECK(lifetime_points >= 0),
- created_at TEXT NOT NULL,
- UNIQUE(business_id, phone)
-);
-CREATE TABLE IF NOT EXISTS rewards (
- id INTEGER PRIMARY KEY AUTOINCREMENT,
- business_id INTEGER NOT NULL REFERENCES businesses(id),
- name TEXT NOT NULL, cost INTEGER NOT NULL CHECK(cost > 0),
- active INTEGER NOT NULL DEFAULT 1
-);
-CREATE TABLE IF NOT EXISTS dishes (
- id INTEGER PRIMARY KEY AUTOINCREMENT,
- business_id INTEGER NOT NULL REFERENCES businesses(id),
- name TEXT NOT NULL,
- points INTEGER NOT NULL CHECK(points BETWEEN 0 AND 1000),
- UNIQUE(business_id, name)
-);
-CREATE TABLE IF NOT EXISTS ledger (
- id INTEGER PRIMARY KEY AUTOINCREMENT,
- business_id INTEGER NOT NULL REFERENCES businesses(id),
- customer_id INTEGER NOT NULL REFERENCES customers(id),
- actor_user_id INTEGER NOT NULL REFERENCES users(id),
- kind TEXT NOT NULL CHECK(kind IN ('earn','redeem')),
- points_delta INTEGER NOT NULL,
- amount_centimes INTEGER,
- reward_id INTEGER REFERENCES rewards(id),
- receipt_ref TEXT,
- created_at TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS unique_business_receipt ON ledger(business_id, receipt_ref)
- WHERE receipt_ref IS NOT NULL AND kind='earn';
-CREATE TABLE IF NOT EXISTS ledger_items (
- ledger_id INTEGER NOT NULL REFERENCES ledger(id),
- dish_id INTEGER NOT NULL REFERENCES dishes(id),
- quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 999),
- name TEXT NOT NULL,
- unit_price_centimes INTEGER,
- unit_points INTEGER NOT NULL,
- line_points INTEGER NOT NULL,
- PRIMARY KEY (ledger_id, dish_id)
-);
-CREATE INDEX IF NOT EXISTS idx_ledger_business_customer ON ledger(business_id, customer_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_customers_business ON customers(business_id);
-CREATE INDEX IF NOT EXISTS idx_ledger_business ON ledger(business_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_customers_business_recent ON customers(business_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_customers_wallet ON customers(linked_user_id, business_id);
-CREATE INDEX IF NOT EXISTS idx_ledger_customer_activity ON ledger(customer_id, kind, created_at);
-CREATE INDEX IF NOT EXISTS idx_ledger_business_recent ON ledger(business_id, id DESC);
-CREATE INDEX IF NOT EXISTS idx_rewards_business_active ON rewards(business_id, active, cost);
-CREATE TABLE IF NOT EXISTS auth_rate_limits (
- bucket TEXT NOT NULL, window_start INTEGER NOT NULL, attempts INTEGER NOT NULL,
- PRIMARY KEY (bucket, window_start)
-);
-CREATE INDEX IF NOT EXISTS idx_auth_rate_window ON auth_rate_limits(window_start);
-'''
+# Schéma de la base : voir migrations.py (migrations numérotées).
 
-# Colonnes ajoutées sans toucher aux lignes existantes (SQLite et PostgreSQL).
-# Les plats déjà créés gardent un prix vide (« à compléter ») et restent actifs.
-ADDED_COLUMNS = [
-    ('dishes', 'description', 'TEXT'),
-    ('dishes', 'price_centimes', 'INTEGER CHECK(price_centimes >= 0)'),
-    ('dishes', 'active', 'INTEGER NOT NULL DEFAULT 1'),
-    ('ledger', 'idempotency_key', 'TEXT'),
-    # Nom de la récompense au moment de l'échange (l'historique ne suit pas les renommages).
-    ('ledger', 'reward_name', 'TEXT'),
-]
 # Clé aléatoire d'un formulaire de points : un double envoi n'est enregistré qu'une fois.
 IDEMPOTENCY_KEY = re.compile(r'[A-Za-z0-9_-]{20,64}')
-IDEMPOTENCY_INDEX = ('CREATE UNIQUE INDEX IF NOT EXISTS unique_business_idempotency '
-                     'ON ledger(business_id, idempotency_key) WHERE idempotency_key IS NOT NULL')
 
 db_pool = None
 
@@ -259,22 +167,13 @@ def connection():
         conn.close()
 
 def init_db():
+    # Applique les migrations manquantes (voir migrations.py et SAUVEGARDE_ET_MIGRATIONS.md).
     with connection() as c:
-        if DATABASE_URL:
-            pg_initialize(c, SCHEMA, ADDED_COLUMNS + [('dishes', 'image_jpeg', 'BYTEA')], IDEMPOTENCY_INDEX)
-            return
-        c.executescript(SCHEMA)
-        c.execute('PRAGMA journal_mode=WAL')
-        c.execute('BEGIN IMMEDIATE')
-        for table, col, spec in [('businesses','brand_color',"TEXT NOT NULL DEFAULT '#16a34a'"),('businesses','logo_png','BLOB'),('business_members','enabled','INTEGER NOT NULL DEFAULT 1'),('users','session_version','INTEGER NOT NULL DEFAULT 0'),
-                                 *ADDED_COLUMNS, ('dishes','image_jpeg','BLOB')]:
-            if col not in {r['name'] for r in c.execute(f'PRAGMA table_info({table})')}:
-                c.execute(f'ALTER TABLE {table} ADD COLUMN {col} {spec}')
-        c.execute(IDEMPOTENCY_INDEX)
-        c.execute("CREATE TABLE IF NOT EXISTS reversals (ledger_id INTEGER PRIMARY KEY REFERENCES ledger(id), actor_user_id INTEGER NOT NULL REFERENCES users(id), reason TEXT NOT NULL, created_at TEXT NOT NULL)")
-        c.execute("CREATE TABLE IF NOT EXISTS subscriptions (business_id INTEGER PRIMARY KEY REFERENCES businesses(id), status TEXT NOT NULL DEFAULT 'trial', expires_on TEXT, monthly_centimes INTEGER NOT NULL DEFAULT 0)")
-        c.execute("CREATE TABLE IF NOT EXISTS subscription_payments (id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id), amount_centimes INTEGER NOT NULL CHECK(amount_centimes>0), reference TEXT NOT NULL, paid_on TEXT NOT NULL, UNIQUE(business_id,reference))")
-        c.execute('COMMIT')
+        if not DATABASE_URL:
+            c.execute('PRAGMA journal_mode=WAL')
+        applied = migrate_schema(c, postgres=bool(DATABASE_URL))
+    if applied:
+        log_event('db.migrated', versions=applied)
 
 def startup():
     init_db()
@@ -1537,6 +1436,13 @@ from sales_module import install as install_sales
 install_sales(globals())
 
 if __name__=='__main__':
+    if '--migrations' in sys.argv:
+        # Lecture seule : affiche les migrations appliquées et en attente, sans rien modifier.
+        with connection() as c:
+            rows = migration_status(c, postgres=bool(DATABASE_URL))
+        for version, name, applied_at in rows:
+            print(f'{version:>3}  {"appliquée le " + applied_at if applied_at else "EN ATTENTE":<36} {name}')
+        raise SystemExit(0)
     init_db()
     if '--create-admin' in sys.argv:
         email=input('Email administrateur : ').strip().lower()

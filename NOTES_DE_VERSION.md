@@ -15,6 +15,11 @@
 
 Après le déploiement, consultez dans les journaux l’événement `auth.login` : `forwarded_hops` doit valoir 1 pour un visiteur ordinaire. S’il vaut 2, réglez `ZIDLY_PROXY_HOPS=2`.
 
+**Base de données — lot B**
+- Migrations numérotées (`migrations.py`), chacune dans sa transaction et inscrite dans la nouvelle table `schema_migrations`. Une base 1.1 existante est reprise telle quelle (migration 1), puis complétée (migration 2).
+- L’application refuse de démarrer sur une base migrée par une version plus récente du code.
+- `python app.py --migrations` affiche l’état sans rien modifier. Procédure de sauvegarde, d’essai et de retour arrière : [SAUVEGARDE_ET_MIGRATIONS.md](SAUVEGARDE_ET_MIGRATIONS.md).
+
 Migration additive au démarrage : nouvelles colonnes dans `dishes` et `ledger` (dont `reward_name`), nouvelle table `ledger_items`, deux index. Aucune donnée existante n’est modifiée. Sauvegardez la base Neon avant le déploiement.
 
 # ZIDLY 1.1.0

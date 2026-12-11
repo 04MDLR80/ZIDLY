@@ -11,6 +11,7 @@ from PIL import Image
 
 from test_flows import app, DB_PATH, csrf, signin
 import app as zidly
+import migrations
 
 HTML = {'Accept': 'text/html,application/xhtml+xml'}
 
@@ -71,9 +72,8 @@ def test_docker_image_ships_every_local_module():
 def test_migration_keeps_existing_dishes_and_ledger(tmp_path, monkeypatch):
     # Base créée par la version précédente : plats sans prix ni photo, ledger sans clé.
     old = tmp_path / 'ancienne.sqlite3'
-    schema = zidly.SCHEMA.split('CREATE TABLE IF NOT EXISTS ledger_items')[0]
     with sqlite3.connect(old) as c:
-        c.executescript(schema)
+        c.executescript(migrations.SCHEMA_1_1)
         c.execute("INSERT INTO users(name,email,password_hash,role,created_at) VALUES('A','a@x','h','merchant','2026-01-01 10:00 UTC')")
         c.execute("INSERT INTO businesses(name,slug,created_at) VALUES('Ancien','ancien','2026-01-01 10:00 UTC')")
         c.execute("INSERT INTO dishes(business_id,name,points) VALUES(1,'Tajine',8)")

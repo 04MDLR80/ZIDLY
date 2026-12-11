@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssl ca-cert
     && mkdir /app/instance && chown zidly:zidly /app/instance
 COPY requirements.txt constraints.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py final_modules.py postgres_db.py sales_module.py ./
+COPY app.py final_modules.py migrations.py postgres_db.py sales_module.py ./
 COPY templates ./templates
 COPY static ./static
 USER zidly
