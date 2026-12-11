@@ -1,0 +1,41 @@
+{% extends 'base.html' %}{% block title %}Transaction confirmée{% endblock %}{% block content %}{% include 'business_nav.html' %}
+<div class="recap-layout">
+  <section class="card recap-card" aria-labelledby="receipt-title">
+    {% if sale.reason %}
+    <div class="recognised-banner is-cancelled"><span class="recognised-circle">!</span><div><strong>Transaction annulée</strong><small>Motif : {{ sale.reason }}</small></div></div>
+    {% else %}
+    <div class="sale-success"><span class="sale-success-check" aria-hidden="true">✓</span><div><strong id="receipt-title">+{{ sale.points_delta }} points crédités</strong><small>{{ client.name }} · nouveau solde {{ client.points }} points</small></div></div>
+    {% endif %}
+    <div class="recap-client"><div class="avatar">{{ client.name[:1]|upper }}</div><div><strong>{{ client.name }}</strong><span class="mono small muted">{{ client.card_code }}</span></div></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Produit</th><th scope="col">Qté</th><th scope="col">Prix</th><th scope="col">Points</th></tr></thead>
+        <tbody>
+        {% for item in sale['items'] %}
+          <tr><td style="white-space:normal">{{ item.name }}</td><td>× {{ item.quantity }}</td>
+            <td>{{ '%.2f'|format(item.unit_price_centimes*item.quantity/100) ~ ' DH' if item.unit_price_centimes is not none else '—' }}</td>
+            <td class="positive">+{{ item.line_points }}</td></tr>
+        {% else %}
+          <tr><td colspan="4" class="empty-row">Crédit au montant (sans détail des produits).</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <dl class="recap-totals">
+      <div><dt>Total payé</dt><dd>{{ '%.2f'|format(sale.amount_centimes/100) ~ ' DH' if sale.amount_centimes is not none else '—' }}</dd></div>
+      <div class="recap-gain"><dt>Points gagnés</dt><dd>+{{ sale.points_delta }} pts</dd></div>
+      <div class="recap-new"><dt>Solde actuel</dt><dd>{{ client.points }} pts</dd></div>
+      <div><dt>Date</dt><dd>{{ sale.created_at }}</dd></div>
+      <div><dt>Employé</dt><dd>{{ sale.actor_name }}</dd></div>
+      {% if sale.receipt_ref %}<div><dt>Ticket</dt><dd>{{ sale.receipt_ref }}</dd></div>{% endif %}
+    </dl>
+  </section>
+  <aside class="card recap-confirm">
+    <span class="eyebrow">ET MAINTENANT ?</span>
+    <a class="btn btn-primary btn-lg btn-full" href="/business/{{ business.id }}/scanner">Scanner le client suivant</a>
+    <a class="btn btn-outline btn-full" href="/business/{{ business.id }}/sale?cid={{ client.id }}">Nouvelle vente pour {{ client.name }}</a>
+    {% if business.member_role == 'owner' %}<a class="btn btn-outline btn-full" href="/business/{{ business.id }}/transactions?q={{ client.card_code }}">Historique de ce client</a>{% endif %}
+    <p class="small muted">Le client voit son nouveau solde sur sa carte ZIDLY. Une erreur ? Le responsable peut annuler la transaction depuis l’historique ; l’opération d’origine reste conservée.</p>
+  </aside>
+</div>
+{% endblock %}

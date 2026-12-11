@@ -39,6 +39,9 @@
   async function identify(code) {
     if (accepted) return;
     accepted = true; busy = true; controls();
+    // Retour visible et tactile : cadre vert et courte vibration (si le téléphone le permet).
+    area.classList.add('is-recognised');
+    try { navigator.vibrate?.(120); } catch (_) {}
     message('Carte reconnue. Identification…');
     try { await close(false); }
     catch (err) { console.warn('ZIDLY : fermeture caméra', err); }

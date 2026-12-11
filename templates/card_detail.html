@@ -1,7 +1,7 @@
 {% extends 'base.html' %}{% block title %}Ma carte {{ card.business_name }}{% endblock %}{% block content %}
 <section class="pass-page"><div class="pass-page-heading"><span class="eyebrow">ZIDLY · CARTE ACTIVE</span><h1>Votre carte est prête <span class="pass-check">✓</span></h1><p>Présentez ce QR personnel à la caisse de <b>{{ card.business_name }}</b> pour cumuler des points.</p></div>
 <div class="pass-grid"><article class="personal-pass"><div class="personal-pass-header" style="background:{{ card.brand_color }}">{% if card.has_logo %}<img src="/brand/{{ card.business_id }}.png" width="72" height="72" style="object-fit:contain" alt="Logo du commerce">{% endif %}<div><span>CARTE DE FIDÉLITÉ</span><h2>{{ card.business_name }}</h2></div><strong>ZIDLY<span>.</span></strong></div>
-  <div class="personal-pass-body"><div class="pass-balance"><strong>{{ card.points }}</strong><span>points disponibles</span></div>
+  <div class="personal-pass-body"><div class="live-banner" id="card-live" role="status" aria-live="polite" hidden data-url="/wallet/card/{{ card.id }}/live" data-last="{{ history[0].id if history else 0 }}" data-points="{{ card.points }}"></div><div class="pass-balance"><strong id="card-points">{{ card.points }}</strong><span>points disponibles</span></div>
     <div class="pass-code"><img src="/wallet/card/{{ card.id }}.png" alt="Votre QR de fidélité personnel pour {{ card.business_name }}" width="260" height="260"><p>Présentez ce QR au caissier</p><small>{{ card.card_code }}</small></div>
     <div class="pass-member"><span>TITULAIRE</span><strong>{{ card.name }}</strong></div>
   </div>
@@ -13,6 +13,10 @@
     {% if wallet_services.google %}<a class="btn btn-outline btn-full" href="/wallet/google/{{ card.id }}">Ajouter à Google Wallet</a>{% else %}<span class="btn btn-outline btn-full pass-disabled">Google Wallet · bientôt</span>{% endif %}</div>
     <p class="small muted" style="margin-top:13px">L'ajout au Wallet est disponible dès que ZIDLY active ses identifiants d'émetteur Apple et Google. Sans cela, la carte web et son QR restent utilisables. Les points affichés dans Wallet ne se synchronisent pas encore automatiquement.</p>
   </div>
+  <div class="card card-history"><span class="eyebrow">HISTORIQUE · {{ card.business_name }}</span><h2>Mes points</h2>
+    {% with entries=history %}{% include 'card_history.html' %}{% endwith %}
+  </div>
   <div class="pass-lower-links">{% if user and user.role=='customer' %}<a href="/wallet">← Voir toutes mes cartes</a>{% else %}<a href="/register">Créer un compte ZIDLY</a><span> · </span><a href="/login">Se connecter</a>{% endif %}</div>
 </div></div></section>
+<script src="/static/card-live.js" defer></script>
 {% endblock %}

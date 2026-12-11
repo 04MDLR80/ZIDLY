@@ -3,7 +3,9 @@
 Run directly with ZIDLY_TEST_DATABASE_URL set to a test database user that can
 create schemas. The script isolates its tables in a new, randomly named schema.
 """
+import base64
 from concurrent.futures import ThreadPoolExecutor
+import io
 import os
 from pathlib import Path
 import re
@@ -14,6 +16,7 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from fastapi.testclient import TestClient
+from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -95,14 +98,45 @@ def main():
                            'paid_on': '2026-12-04'}
                 payment_url = f'/admin/subscriptions/{bid}/payment'
                 assert admin.post(payment_url, data=payment, follow_redirects=False).status_code == 303
-                assert admin.post(payment_url, data=payment, follow_redirects=False).status_code == 409
+                # Paiement en double : message d'erreur sur la page, aucune seconde ligne.
+                assert admin.post(payment_url, data=payment, follow_redirects=False).status_code == 303
                 assert 'PAY-TEST' in admin.get('/admin/subscriptions').text
+                with connection() as c:
+                    assert c.execute('SELECT COUNT(*) FROM subscription_payments WHERE business_id=?', (bid,)).fetchone()[0] == 1
+
+                # Vente par produits : photo BYTEA, récapitulatif, double confirmation simultanée.
+                buffer = io.BytesIO()
+                Image.new('RGB', (600, 400), (30, 160, 80)).save(buffer, 'PNG')
+                owner.post(f'/business/{bid}/dishes', data={
+                    'csrf': csrf(owner.get(f'/business/{bid}/products')), 'name': 'Burger', 'price': '45',
+                    'points': '7', 'image': base64.b64encode(buffer.getvalue()).decode()})
+                with connection() as c:
+                    dish = c.execute('SELECT id FROM dishes WHERE business_id=? AND name=?', (bid, 'Burger')).fetchone()[0]
+                photo = owner.get(f'/business/{bid}/products/{dish}.jpg')
+                assert photo.status_code == 200 and photo.headers['content-type'] == 'image/jpeg'
+                review = owner.post(f'/business/{bid}/sale/review', data={
+                    'csrf': csrf(owner.get(f'/business/{bid}/sale?cid={cid}')), 'customer_id': cid, f'dish_{dish}': '2'})
+                fields = dict(re.findall(r'<input type="hidden" name="(csrf|customer_id|cart|key|sig)" value="([^"]*)"',
+                                         review.text))
+                assert len(fields) == 5, review.text
+
+                def confirm(_):
+                    return owner.post(f'/business/{bid}/sale/confirm', data=fields, follow_redirects=False).status_code
+
+                with ThreadPoolExecutor(2) as workers:
+                    assert list(workers.map(confirm, range(2))) == [303, 303]
+                with connection() as c:
+                    assert c.execute('SELECT points FROM customers WHERE id=?', (cid,)).fetchone()[0] == 4 + 14
+                    assert c.execute('SELECT COUNT(*) FROM ledger WHERE idempotency_key=?', (fields['key'],)).fetchone()[0] == 1
+                    assert c.execute('SELECT COUNT(*) FROM ledger_items').fetchone()[0] == 1
+                assert guest.get(f'/wallet/card/{cid}/live').json()['points'] == 18
+                assert '2 × Burger' in owner.get(f'/business/{bid}/transactions', params={'q': 'client'}).text
                 export = owner.get(f'/business/{bid}/export/transactions.csv')
-                assert export.status_code == 200 and 'SAME-TICKET' in export.text
+                assert export.status_code == 200 and 'SAME-TICKET' in export.text and '2 x Burger' in export.text
                 owner.close()
                 second.close()
                 guest.close()
-            print('PostgreSQL OK : démarrage production, inscription QR, isolation, concurrence et export.')
+            print('PostgreSQL OK : démarrage production, inscription QR, isolation, concurrence, vente par produits et export.')
         finally:
             db.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(schema)))
 

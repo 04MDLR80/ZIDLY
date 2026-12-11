@@ -3,33 +3,8 @@
 {% block content %}{% include 'business_nav.html' %}
 <div class="note" style="margin-bottom:20px"><strong>QR code d’inscription :</strong> le client scanne votre affiche et crée sa carte directement. <a class="btn btn-primary btn-sm" href="/business/{{ business.id }}/join-qr">Voir mon affiche QR →</a></div><div class="two-col"><section class="card"><h2>Paramètres de fidélité</h2><p class="muted">Configurez le programme de votre établissement.</p><form method="post" action="/business/{{ business.id }}/settings"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Nom du commerce<input name="name" maxlength="100" value="{{ business.name }}" required></label><label>Points offerts pour 10 DH dépensés<input type="number" name="points_per_10mad" min="1" max="100" value="{{ business.points_per_10mad }}" required></label><div class="note">Exemple : 1 point pour 10 DH. Un achat de 45 DH crédite 4 points. Les points ne sont pas recalculés rétroactivement.</div><button class="btn btn-primary">Enregistrer les modifications</button></form></section><section class="card"><h2>Équipe et caisse</h2><p class="muted">Un caissier peut enregistrer les achats, mais ne peut pas modifier les récompenses.</p><div class="reward-list">{% for m in members %}<div class="reward-row"><div class="avatar">{{ m.name[:1]|upper }}</div><div><strong>{{ m.name }} <span class="chip">{{ m.role }}</span></strong><span class="muted small">{{ m.email }} · {{ "Actif" if m.enabled else "Désactivé" }}</span></div>{% if m.role=="cashier" %}<form method="post" action="/business/{{ business.id }}/staff/{{ m.id }}/toggle"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-outline btn-sm">{{ "Désactiver" if m.enabled else "Réactiver" }}</button></form>{% endif %}</div>{% endfor %}</div><div class="divider"></div><h3>Ajouter un caissier</h3><form method="post" action="/business/{{ business.id }}/staff"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Nom<input name="name" required></label><label>Email<input name="email" type="email" required></label><label>Mot de passe initial<input name="password" type="password" minlength="10" required></label><button class="btn btn-outline btn-full">Créer l'accès caissier</button></form></section></div>
 <section class="card" id="dish-catalog" style="margin-top:20px">
-  <h2>Points par plat</h2>
-  <p class="muted">Les plats et leurs points apparaissent en caisse après la sélection d’un client.</p>
-  <div class="two-col">
-    <form method="post" action="/business/{{ business.id }}/dishes">
-      <h3>Ajouter un plat</h3>
-      <input type="hidden" name="csrf" value="{{ csrf }}">
-      <label>Nom du plat<input name="name" maxlength="80" required></label>
-      <label>Points par unité<input name="points" type="number" min="0" max="1000" step="1" required></label>
-      <button class="btn btn-primary">Ajouter le plat</button>
-    </form>
-    <div class="stack">
-      {% for dish in dishes %}
-      <details>
-        <summary>{{ dish.name }} · {{ dish.points }} pts/u.</summary>
-        <form method="post" action="/business/{{ business.id }}/dishes">
-          <input type="hidden" name="csrf" value="{{ csrf }}">
-          <input type="hidden" name="dish_id" value="{{ dish.id }}">
-          <label>Nom du plat<input name="name" maxlength="80" value="{{ dish.name }}" required></label>
-          <label>Points par unité<input name="points" type="number" min="0" max="1000" step="1"
-                                         value="{{ dish.points }}" required></label>
-          <button class="btn btn-outline">Enregistrer le plat</button>
-        </form>
-      </details>
-      {% else %}
-      <p class="muted">Aucun plat configuré.</p>
-      {% endfor %}
-    </div>
-  </div>
+  <div class="card-header"><div><h2>Produits et points par plat</h2>
+  <p class="muted">Le catalogue (prix, photo, points par unité, disponibilité) se gère désormais dans la page Produits. {{ product_count }} produit{{ 's' if product_count > 1 else '' }} actif{{ 's' if product_count > 1 else '' }}.</p></div>
+  <a class="btn btn-primary btn-sm" href="/business/{{ business.id }}/products">Gérer les produits →</a></div>
 </section>
 <section class="card" style="margin-top:20px"><h2>Identité visuelle</h2><form method="post" id="brand-form" action="/business/{{ business.id }}/branding"><input type="hidden" name="csrf" value="{{ csrf }}"><label>Couleur de la carte<input type="color" name="color" value="{{ business.brand_color }}"></label><label>Logo (PNG, JPEG, WebP)<input type="file" id="brand-file" accept="image/png,image/jpeg,image/webp"></label><input type="hidden" name="logo" id="brand-data"><label><input type="checkbox" name="remove_logo" value="1"> Retirer le logo existant</label><button class="btn btn-primary">Enregistrer l'identité</button></form></section><script src="/static/branding.js" defer></script>{% endblock %}

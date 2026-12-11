@@ -1,0 +1,46 @@
+{% extends 'base.html' %}{% block title %}Nouvelle vente{% endblock %}{% block content %}{% include 'business_nav.html' %}
+<section class="card sale-client" aria-label="Client de la vente">
+  <div class="avatar">{{ client.name[:1]|upper }}</div>
+  <div class="sale-client-copy"><span class="eyebrow">ÉTAPE 02 · CHOISIR LES PRODUITS</span><strong>{{ client.name }}</strong><span class="mono small muted">{{ client.card_code }}</span></div>
+  <div class="scan-balance"><span>Solde actuel</span><strong>{{ client.points }}</strong><small>points</small></div>
+</section>
+{% if products %}
+<form method="post" action="/business/{{ business.id }}/sale/review" id="sale-form" class="sale-form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="customer_id" value="{{ client.id }}">
+  <div class="product-grid">
+  {% for p in products %}
+    <article class="product-card">
+      <div class="product-thumb">{% if p.image_size %}<img src="/business/{{ business.id }}/products/{{ p.id }}.jpg?v={{ p.image_size }}" alt="" width="64" height="64" loading="lazy">{% else %}<span>{{ p.name[:1]|upper }}</span>{% endif %}</div>
+      <div class="product-card-copy">
+        <strong>{{ p.name }}</strong>
+        {% if p.description %}<p class="small">{{ p.description }}</p>{% endif %}
+        <div class="product-meta">{% if p.price_centimes is not none %}<span class="product-price">{{ '%.2f'|format(p.price_centimes/100) }} DH</span>{% else %}<span class="small muted">Prix non renseigné</span>{% endif %}<span class="chip chip-green">+{{ p.points }} pt{{ 's' if p.points > 1 else '' }}</span></div>
+      </div>
+      <div class="qty-stepper">
+        <button type="button" class="qty-btn" data-step="-1" aria-label="Retirer un {{ p.name }}">−</button>
+        <input type="number" name="dish_{{ p.id }}" min="0" max="999" step="1" inputmode="numeric" placeholder="0"
+               value="{{ chosen.get(p.id, '') }}" aria-label="Quantité de {{ p.name }}"
+               data-points="{{ p.points }}" data-price="{{ p.price_centimes if p.price_centimes is not none else '' }}">
+        <button type="button" class="qty-btn" data-step="1" aria-label="Ajouter un {{ p.name }}">+</button>
+      </div>
+    </article>
+  {% endfor %}
+  </div>
+  <div class="sale-bar" role="region" aria-label="Total de la vente">
+    <div class="sale-bar-figures">
+      <div><span>Total</span><strong id="sale-total-price">0.00 DH</strong></div>
+      <div><span>Points</span><strong class="positive" id="sale-total-points">+0</strong></div>
+    </div>
+    <button class="btn btn-primary btn-lg" id="sale-review-button">Voir le récapitulatif →</button>
+  </div>
+  <p class="small muted sale-note">Indicatif : le serveur recalcule les prix et les points à partir de votre catalogue avant toute confirmation.</p>
+</form>
+<script src="/static/sale.js" defer></script>
+{% else %}
+<div class="card empty-state"><h2>Aucun produit disponible</h2>
+  {% if business.member_role == 'owner' %}<p>Ajoutez vos produits (prix et points par unité) pour vendre depuis le scanner.</p><a class="btn btn-primary" href="/business/{{ business.id }}/products">Ajouter des produits →</a>
+  {% else %}<p>Le responsable du commerce doit d’abord ajouter des produits. En attendant, créditez au montant depuis le Mode caisse.</p><a class="btn btn-primary" href="/business/{{ business.id }}/cashier?cid={{ client.id }}">Ouvrir le Mode caisse →</a>{% endif %}
+</div>
+{% endif %}
+{% endblock %}

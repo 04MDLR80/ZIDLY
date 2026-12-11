@@ -1,0 +1,14 @@
+<ul class="history-list">
+{% for t in entries %}
+  <li class="{{ 'is-reversed' if t.reversed else '' }}">
+    <div class="history-copy">
+      <strong>{% if t.kind == 'earn' %}Achat{% else %}Récompense{% if t.reward_name %} · {{ t.reward_name }}{% endif %}{% endif %}</strong>
+      {% if t['items'] %}<span class="history-items">{% for i in t['items'] %}{{ i.quantity }} × {{ i.name }}{{ ', ' if not loop.last else '' }}{% endfor %}</span>{% endif %}
+      <small>{{ t.created_at }}{% if t.reversed %} · <span class="chip chip-red">Annulée</span>{% endif %}</small>
+    </div>
+    <strong class="history-points {{ 'positive' if t.points_delta > 0 else 'negative' }}">{{ '+' if t.points_delta > 0 else '' }}{{ t.points_delta }} pts</strong>
+  </li>
+{% else %}
+  <li class="history-empty muted small">Aucune opération pour le moment.</li>
+{% endfor %}
+</ul>

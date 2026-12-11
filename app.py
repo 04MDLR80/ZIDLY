@@ -34,6 +34,8 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.middleware.sessions import SessionMiddleware
 
+from final_modules import decode_image
+
 ROOT = Path(__file__).resolve().parent
 INSTANCE = ROOT / 'instance'
 INSTANCE.mkdir(exist_ok=True)
@@ -164,6 +166,17 @@ CREATE TABLE IF NOT EXISTS ledger (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS unique_business_receipt ON ledger(business_id, receipt_ref)
  WHERE receipt_ref IS NOT NULL AND kind='earn';
+CREATE TABLE IF NOT EXISTS ledger_items (
+ ledger_id INTEGER NOT NULL REFERENCES ledger(id),
+ dish_id INTEGER NOT NULL REFERENCES dishes(id),
+ quantity INTEGER NOT NULL CHECK(quantity BETWEEN 1 AND 999),
+ name TEXT NOT NULL,
+ unit_price_centimes INTEGER,
+ unit_points INTEGER NOT NULL,
+ line_points INTEGER NOT NULL,
+ PRIMARY KEY (ledger_id, dish_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_business_customer ON ledger(business_id, customer_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_customers_business ON customers(business_id);
 CREATE INDEX IF NOT EXISTS idx_ledger_business ON ledger(business_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_customers_business_recent ON customers(business_id, id DESC);
@@ -177,6 +190,17 @@ CREATE TABLE IF NOT EXISTS auth_rate_limits (
 );
 CREATE INDEX IF NOT EXISTS idx_auth_rate_window ON auth_rate_limits(window_start);
 '''
+
+# Colonnes ajoutées sans toucher aux lignes existantes (SQLite et PostgreSQL).
+# Les plats déjà créés gardent un prix vide (« à compléter ») et restent actifs.
+ADDED_COLUMNS = [
+    ('dishes', 'description', 'TEXT'),
+    ('dishes', 'price_centimes', 'INTEGER CHECK(price_centimes >= 0)'),
+    ('dishes', 'active', 'INTEGER NOT NULL DEFAULT 1'),
+    ('ledger', 'idempotency_key', 'TEXT'),
+]
+IDEMPOTENCY_INDEX = ('CREATE UNIQUE INDEX IF NOT EXISTS unique_business_idempotency '
+                     'ON ledger(business_id, idempotency_key) WHERE idempotency_key IS NOT NULL')
 
 db_pool = None
 
@@ -199,14 +223,16 @@ def connection():
 def init_db():
     with connection() as c:
         if DATABASE_URL:
-            pg_initialize(c, SCHEMA)
+            pg_initialize(c, SCHEMA, ADDED_COLUMNS + [('dishes', 'image_jpeg', 'BYTEA')], IDEMPOTENCY_INDEX)
             return
         c.executescript(SCHEMA)
         c.execute('PRAGMA journal_mode=WAL')
         c.execute('BEGIN IMMEDIATE')
-        for table, col, spec in [('businesses','brand_color',"TEXT NOT NULL DEFAULT '#16a34a'"),('businesses','logo_png','BLOB'),('business_members','enabled','INTEGER NOT NULL DEFAULT 1'),('users','session_version','INTEGER NOT NULL DEFAULT 0')]:
+        for table, col, spec in [('businesses','brand_color',"TEXT NOT NULL DEFAULT '#16a34a'"),('businesses','logo_png','BLOB'),('business_members','enabled','INTEGER NOT NULL DEFAULT 1'),('users','session_version','INTEGER NOT NULL DEFAULT 0'),
+                                 *ADDED_COLUMNS, ('dishes','image_jpeg','BLOB')]:
             if col not in {r['name'] for r in c.execute(f'PRAGMA table_info({table})')}:
                 c.execute(f'ALTER TABLE {table} ADD COLUMN {col} {spec}')
+        c.execute(IDEMPOTENCY_INDEX)
         c.execute("CREATE TABLE IF NOT EXISTS reversals (ledger_id INTEGER PRIMARY KEY REFERENCES ledger(id), actor_user_id INTEGER NOT NULL REFERENCES users(id), reason TEXT NOT NULL, created_at TEXT NOT NULL)")
         c.execute("CREATE TABLE IF NOT EXISTS subscriptions (business_id INTEGER PRIMARY KEY REFERENCES businesses(id), status TEXT NOT NULL DEFAULT 'trial', expires_on TEXT, monthly_centimes INTEGER NOT NULL DEFAULT 0)")
         c.execute("CREATE TABLE IF NOT EXISTS subscription_payments (id INTEGER PRIMARY KEY, business_id INTEGER NOT NULL REFERENCES businesses(id), amount_centimes INTEGER NOT NULL CHECK(amount_centimes>0), reference TEXT NOT NULL, paid_on TEXT NOT NULL, UNIQUE(business_id,reference))")
@@ -246,7 +272,7 @@ def redirect(path):
 # Pages internes vers lesquelles la connexion peut renvoyer (jamais une URL externe).
 SAFE_NEXT = re.compile(
     r'/(?:join/[a-z0-9-]{1,100}|wallet(?:/card/\d{1,12}|/claim)?'
-    r'|business(?:/\d{1,12}(?:/(?:cashier|customers(?:/\d{1,12})?|rewards|settings|transactions|join-qr))?)?'
+    r'|business(?:/\d{1,12}(?:/(?:cashier|customers(?:/\d{1,12})?|rewards|settings|transactions|join-qr|scanner|products))?)?'
     r'|admin(?:/subscriptions)?|account/password)'
 )
 
@@ -327,7 +353,8 @@ async def check_form(req, call_next):
     if req.method in {'POST', 'PUT', 'PATCH', 'DELETE'}:
         content_type = req.headers.get('content-type', '').split(';', 1)[0].strip().lower()
         body = bytearray()
-        limit = 8_500_000 if re.fullmatch(r'/business/\d+/branding', req.url.path) else 65_536
+        # Logo et photo de produit : image en base64, 2 Mo maximum avant encodage.
+        limit = 8_500_000 if re.fullmatch(r'/business/\d+/(branding|dishes)', req.url.path) else 65_536
         async for chunk in req.stream():
             if len(body) + len(chunk) > limit:
                 return HTMLResponse('Formulaire trop volumineux.', status_code=413)
@@ -335,7 +362,7 @@ async def check_form(req, call_next):
         if body and content_type != 'application/x-www-form-urlencoded':
             return HTMLResponse('Format de formulaire indisponible.', status_code=415)
         try:
-            max_fields = 2048 if re.fullmatch(r'/business/\d+/earn', req.url.path) else 64
+            max_fields = 2048 if re.fullmatch(r'/business/\d+/(earn|sale/review)', req.url.path) else 64
             fields = parse_qs(body.decode('utf-8'), keep_blank_values=True, max_num_fields=max_fields)
         except ValueError:
             return HTMLResponse('Formulaire invalide.', status_code=400)
@@ -612,22 +639,26 @@ def business_dashboard(req:Request,bid:int):
         stats.update(dict(c.execute("SELECT COUNT(DISTINCT customer_id) buyers, COALESCE(SUM(amount_centimes),0)/100.0 turnover, COALESCE(AVG(amount_centimes),0)/100.0 basket FROM ledger WHERE business_id=? AND kind='earn' AND id NOT IN (SELECT ledger_id FROM reversals)",(bid,)).fetchone()))
         stats['repeat']=c.execute("SELECT COUNT(*) FROM (SELECT customer_id FROM ledger WHERE business_id=? AND kind='earn' AND id NOT IN (SELECT ledger_id FROM reversals) GROUP BY customer_id HAVING COUNT(*)>=2) AS repeat_customers",(bid,)).fetchone()[0]
         stats['inactive']=c.execute("SELECT COUNT(*) FROM customers c WHERE c.business_id=? AND c.created_at < ? AND NOT EXISTS (SELECT 1 FROM ledger l WHERE l.customer_id=c.id AND l.kind='earn' AND l.created_at>=? AND l.id NOT IN (SELECT ledger_id FROM reversals))",(bid,(datetime.now(timezone.utc)-timedelta(days=30)).strftime('%Y-%m-%d'),(datetime.now(timezone.utc)-timedelta(days=30)).strftime('%Y-%m-%d'))).fetchone()[0]
-        dishes = list(c.execute('SELECT name,points FROM dishes WHERE business_id=? ORDER BY name', (bid,)))
+        dishes = list(c.execute('SELECT name,points FROM dishes WHERE business_id=? AND active=1 ORDER BY name', (bid,)))
     return render(req,'business.html',business=b,stats=stats,recent=recent,daily=daily,dishes=dishes)
 
 @app.get('/business/{bid}/scan')
-def scan_personal_card(req:Request,bid:int,code:str=''):
+def scan_personal_card(req:Request,bid:int,code:str='',mode:str=''):
     # Le scan identifie uniquement le client; seul l'achat validé crédite les points.
     user,business=business_access(req,bid)
+    # Depuis la page « Scanner QR », on y revient avec la carte du client.
+    origin=f'/business/{bid}/scanner' if mode=='sale' else f'/business/{bid}/cashier'
     card=code.strip().upper()[:90]
     if not re.fullmatch(r'ZDL-[A-Z0-9-]{8,48}',card):
         flash(req,'QR invalide : scannez le code personnel ZIDLY du consommateur.','error')
-        return redirect(f'/business/{bid}/cashier')
+        return redirect(origin)
     with connection() as c:
-        row=c.execute('SELECT card_code FROM customers WHERE business_id=? AND card_code=?',(bid,card)).fetchone()
+        row=c.execute('SELECT id,card_code FROM customers WHERE business_id=? AND card_code=?',(bid,card)).fetchone()
     if not row:
         flash(req,'Carte introuvable dans ce restaurant. Vérifiez le QR présenté.','error')
-        return redirect(f'/business/{bid}/cashier')
+        return redirect(origin)
+    if mode=='sale':
+        return redirect(f'{origin}?cid={row["id"]}')
     return redirect(f'/business/{bid}/cashier?q={card}')
 
 @app.get('/business/{bid}/cashier', response_class=HTMLResponse)
@@ -648,7 +679,7 @@ def cashier(req:Request,bid:int, q:str='', cid:int|None=Query(default=None, gt=0
         else:
             found=[dict(row) for row in c.execute('SELECT * FROM customers WHERE business_id=? ORDER BY id DESC LIMIT 8',(bid,))]
         rewards=[dict(row) for row in c.execute('SELECT * FROM rewards WHERE business_id=? AND active=1 ORDER BY cost',(bid,))]
-        dishes = list(c.execute('SELECT id,name,points FROM dishes WHERE business_id=? ORDER BY name', (bid,))) if len(found) == 1 else []
+        dishes = list(c.execute('SELECT id,name,points,price_centimes FROM dishes WHERE business_id=? AND active=1 ORDER BY name', (bid,))) if len(found) == 1 else []
     return render(req,'cashier.html',business=b,found=found,rewards=rewards,dishes=dishes,search=q,scanned=(len(found)==1 and q.upper()==found[0]['card_code']))
 
 @app.post('/business/{bid}/customers/new')
@@ -674,20 +705,20 @@ def add_customer(req:Request,bid:int):
 
 @app.post('/business/{bid}/earn')
 def earn_points(req:Request,bid:int):
+    if req.state.form.get('credit_mode') == 'dishes':
+        # Le crédit par produits passe par le récapitulatif puis la confirmation.
+        # 307 : le navigateur renvoie le même formulaire (jeton CSRF compris).
+        return RedirectResponse(f'/business/{bid}/sale/review', status_code=307)
     u,b=business_access(req,bid)
     f=req.state.form
     try: cid=int(f.get('customer_id',0))
     except ValueError: raise HTTPException(400,'Informations invalides.')
     # Après l'opération, la caisse reste sur ce client (succès comme erreur).
     back=f'/business/{bid}/cashier?cid={cid}' if cid>0 else f'/business/{bid}/cashier'
-    by_dish = f.get('credit_mode') == 'dishes'
-    centimes = None
     try:
-        # En mode plats, le montant payé est facultatif.
-        if not by_dish or f.get('amount'):
-            amount=Decimal(str(f.get('amount','')).replace(',','.'))
-            if not amount.is_finite() or not Decimal('0.01') <= amount <= Decimal('100000'): raise ValueError
-            centimes=int((amount*100).quantize(Decimal('1')))
+        amount=Decimal(str(f.get('amount','')).replace(',','.'))
+        if not amount.is_finite() or not Decimal('0.01') <= amount <= Decimal('100000'): raise ValueError
+        centimes=int((amount*100).quantize(Decimal('1')))
     except (ValueError,InvalidOperation):
         flash(req,'Montant invalide.','error'); return redirect(back)
     receipt=str(f.get('receipt_ref','')).strip()[:60] or None
@@ -699,24 +730,7 @@ def earn_points(req:Request,bid:int):
             row=c.execute('SELECT id FROM customers WHERE business_id=? AND id=?',(bid,cid)).fetchone()
             if not row:
                 c.execute('ROLLBACK');raise HTTPException(404,'Client introuvable dans ce commerce.')
-            if by_dish:
-                rates = {str(dish['id']): dish['points'] for dish in c.execute(
-                    'SELECT id,points FROM dishes WHERE business_id=?', (bid,))}
-                earned = 0
-                try:
-                    for key, value in f.items():
-                        if not key.startswith('dish_') or not value:
-                            continue
-                        quantity = int(value)
-                        if not 0 <= quantity <= 999:
-                            raise ValueError
-                        earned += quantity * rates[key[5:]]
-                except (KeyError, ValueError):
-                    c.execute('ROLLBACK')
-                    flash(req, 'Plat ou quantité invalide. Vérifiez la commande.', 'error')
-                    return redirect(back)
-            else:
-                earned = (centimes * b['points_per_10mad']) // 1000
+            earned = (centimes * b['points_per_10mad']) // 1000
             if not 1 <= earned <= 100000:
                 c.execute('ROLLBACK')
                 flash(req, 'La commande doit rapporter entre 1 et 100 000 points.', 'error')
@@ -775,6 +789,22 @@ def customers(req: Request, bid: int, q: str = '', before: int | None = Query(de
                   before=before, next_before=rows[49]['id'] if len(rows) > 50 else None)
 
 
+def attach_items(c, rows):
+    # Ajoute à chaque opération ses produits (copie figée au moment de la vente).
+    ids = [row['id'] for row in rows]
+    for row in rows:
+        row['items'] = []
+    if not ids:
+        return rows
+    by_id = {row['id']: row for row in rows}
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        for item in c.execute(f'''SELECT ledger_id,name,quantity,unit_price_centimes,unit_points,line_points
+                FROM ledger_items WHERE ledger_id IN ({','.join('?' * len(chunk))}) ORDER BY ledger_id,name''', tuple(chunk)):
+            by_id[item['ledger_id']]['items'].append(dict(item))
+    return rows
+
+
 @app.get('/business/{bid}/customers/{cid:int}', response_class=HTMLResponse)
 def customer_detail(req: Request, bid: int, cid: int):
     # Fiche client en lecture seule, réservée au propriétaire du commerce.
@@ -792,6 +822,7 @@ def customer_detail(req: Request, bid: int, cid: int):
             FROM ledger l JOIN users u ON u.id=l.actor_user_id LEFT JOIN rewards rw ON rw.id=l.reward_id
             LEFT JOIN reversals r ON r.ledger_id=l.id
             WHERE l.business_id=? AND l.customer_id=? ORDER BY l.id DESC LIMIT 200''', (bid, cid))]
+        attach_items(c, history)
     return render(req, 'customer_detail.html', business=business, client=dict(client),
                   summary=dict(summary), history=history, page_title='Fiche client')
 
@@ -847,16 +878,39 @@ def settings(req:Request,bid:int):
     u,b=business_access(req,bid,owner=True)
     with connection() as c:
         members=[dict(x) for x in c.execute('''SELECT u.id,u.name,u.email,bm.role,bm.enabled FROM business_members bm JOIN users u ON u.id=bm.user_id WHERE bm.business_id=?''',(bid,))]
-        dishes = list(c.execute('SELECT id,name,points FROM dishes WHERE business_id=? ORDER BY name', (bid,)))
-    return render(req,'settings.html',business=b,members=members,dishes=dishes)
+        product_count = c.execute('SELECT COUNT(*) FROM dishes WHERE business_id=? AND active=1', (bid,)).fetchone()[0]
+    return render(req,'settings.html',business=b,members=members,product_count=product_count)
+
+
+@app.get('/business/{bid}/products', response_class=HTMLResponse)
+def products(req: Request, bid: int):
+    # Catalogue du commerce : seuls les produits actifs sont proposés à la vente.
+    _, business = business_access(req, bid, owner=True)
+    with connection() as c:
+        rows = [dict(r) for r in c.execute('''SELECT id,name,description,price_centimes,points,active,
+            LENGTH(image_jpeg) AS image_size FROM dishes WHERE business_id=? ORDER BY active DESC, name''', (bid,))]
+    return render(req, 'products.html', business=business, products=rows, page_title='Produits')
+
+
+def product_price(value):
+    # Prix en DH saisi par le commerçant, stocké en centimes (0 à 100 000 DH).
+    try:
+        price = Decimal(str(value).strip().replace(',', '.'))
+        if not price.is_finite() or not Decimal('0') <= price <= Decimal('100000') or price.as_tuple().exponent < -2:
+            raise ValueError
+        return int(price * 100)
+    except (ValueError, InvalidOperation):
+        raise ValueError('Prix invalide : indiquez un montant en DH, par exemple 25 ou 12,50.')
 
 
 @app.post('/business/{bid}/dishes')
 def save_dish(req: Request, bid: int):
+    # Ajout ou modification d'un produit (nom, description, prix, points, photo).
     business_access(req, bid, owner=True)
     f = req.state.form
-    settings_url = f'/business/{bid}/settings#dish-catalog'
-    name = f.get('name', '').strip()
+    back = f'/business/{bid}/products'
+    name = str(f.get('name', '')).strip()
+    description = str(f.get('description', '')).strip()[:300] or None
     try:
         points = int(f.get('points', ''))
         dish_id = int(f['dish_id']) if f.get('dish_id') else None
@@ -865,22 +919,57 @@ def save_dish(req: Request, bid: int):
         if dish_id is not None and not 1 <= dish_id <= 2147483647:
             raise ValueError
     except ValueError:
-        flash(req, 'Saisissez un nom de plat et un nombre entier de 0 à 1 000 points.', 'error')
-        return redirect(settings_url)
+        flash(req, 'Saisissez un nom de produit et un nombre entier de 0 à 1 000 points.', 'error')
+        return redirect(back)
+    raw_image = str(f.get('image', ''))
+    try:
+        price = product_price(f.get('price', ''))
+        if len(raw_image) > 2_800_000:
+            raise ValueError('Photo trop volumineuse (2 Mo maximum).')
+        image = decode_image(raw_image, (480, 480), 'JPEG') if raw_image else None
+    except ValueError as err:
+        flash(req, str(err), 'error')
+        return redirect(back)
     try:
         with connection() as c:
             if dish_id is None:
-                c.execute('INSERT INTO dishes(business_id,name,points) VALUES(?,?,?)', (bid, name, points))
+                c.execute('INSERT INTO dishes(business_id,name,description,price_centimes,points,image_jpeg) VALUES(?,?,?,?,?,?)',
+                          (bid, name, description, price, points, image))
             else:
-                result = c.execute('UPDATE dishes SET name=?,points=? WHERE business_id=? AND id=?',
-                                   (name, points, bid, dish_id))
+                result = c.execute('UPDATE dishes SET name=?,description=?,price_centimes=?,points=? WHERE business_id=? AND id=?',
+                                   (name, description, price, points, bid, dish_id))
                 if not result.rowcount:
-                    raise HTTPException(404, 'Plat introuvable dans ce commerce.')
+                    raise HTTPException(404, 'Produit introuvable dans ce commerce.')
+                if image is not None or f.get('remove_image') == '1':
+                    c.execute('UPDATE dishes SET image_jpeg=? WHERE business_id=? AND id=?', (image, bid, dish_id))
     except INTEGRITY_ERRORS:
-        flash(req, 'Un plat porte déjà ce nom dans votre liste.', 'error')
-        return redirect(settings_url)
-    flash(req, 'Plat enregistré.')
-    return redirect(settings_url)
+        flash(req, 'Un produit porte déjà ce nom dans votre catalogue.', 'error')
+        return redirect(back)
+    flash(req, 'Produit enregistré.')
+    return redirect(back)
+
+
+@app.post('/business/{bid}/dishes/{did}/toggle')
+def toggle_dish(req: Request, bid: int, did: int):
+    # Désactiver retire le produit de la vente ; l'historique garde ses lignes.
+    business_access(req, bid, owner=True)
+    with connection() as c:
+        cur = c.execute('UPDATE dishes SET active=1-active WHERE id=? AND business_id=?', (did, bid))
+    if cur.rowcount != 1:
+        raise HTTPException(404, 'Produit introuvable dans ce commerce.')
+    flash(req, 'Disponibilité du produit mise à jour.')
+    return redirect(f'/business/{bid}/products')
+
+
+@app.get('/business/{bid}/products/{did}.jpg')
+def product_photo(req: Request, bid: int, did: int):
+    # Photo visible uniquement par l'équipe du commerce (propriétaire et caissiers).
+    business_access(req, bid)
+    with connection() as c:
+        row = c.execute('SELECT image_jpeg FROM dishes WHERE id=? AND business_id=?', (did, bid)).fetchone()
+    if not row or not row[0]:
+        raise HTTPException(404, 'Photo absente.')
+    return Response(bytes(row[0]), media_type='image/jpeg', headers={'Cache-Control': 'private, max-age=600'})
 
 @app.post('/business/{bid}/settings')
 def settings_save(req:Request,bid:int):
@@ -934,7 +1023,17 @@ def wallet(req:Request):
             ORDER BY r.business_id, r.cost''', (u['id'],))
         for reward in rewards:
             rewards_by_business[reward['business_id']].append(dict(reward))
-    return render(req,'wallet.html',memberships=rows,rewards_by_business=rewards_by_business,wallet_services=wallet_config())
+        history = {row['id']: card_history(c, row['id'], 3) for row in rows}
+    return render(req,'wallet.html',memberships=rows,rewards_by_business=rewards_by_business,history=history,wallet_services=wallet_config())
+
+
+def card_history(c, cid, limit):
+    # Opérations d'une carte vues par son titulaire : date, points, produits, annulation.
+    rows = [dict(r) for r in c.execute('''SELECT l.id,l.kind,l.points_delta,l.amount_centimes,l.created_at,
+        rw.name AS reward_name, r.ledger_id IS NOT NULL AS reversed FROM ledger l
+        LEFT JOIN rewards rw ON rw.id=l.reward_id LEFT JOIN reversals r ON r.ledger_id=l.id
+        WHERE l.customer_id=? ORDER BY l.id DESC LIMIT ?''', (cid, limit))]
+    return attach_items(c, rows)
 
 @app.get('/wallet/claim', response_class=HTMLResponse)
 def claim_page(req:Request):
@@ -967,7 +1066,9 @@ def wallet_card_detail(req:Request,cid:int):
     one_time=req.session.pop('guest_claim',None)
     if isinstance(one_time,dict) and one_time.get('cid')==cid and not user:
         claim=one_time.get('code')
-    return render(req,'card_detail.html',card=card,claim=claim,
+    with connection() as c:
+        history=card_history(c,cid,30)
+    return render(req,'card_detail.html',card=card,claim=claim,history=history,
                   is_guest=(not user),wallet_services=wallet_config())
 
 @app.get('/wallet/card/{cid}.png')
@@ -1288,6 +1389,8 @@ def seed_demo():
 
 from final_modules import install
 install(globals())
+from sales_module import install as install_sales
+install_sales(globals())
 
 if __name__=='__main__':
     init_db()

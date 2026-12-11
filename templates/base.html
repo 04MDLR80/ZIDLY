@@ -31,12 +31,13 @@
         {% if business.member_role=='owner' %}
         <a href="/business/{{ business.id }}" class="side-link {{ 'selected' if path==('/business/' ~ business.id) else '' }}">{{ icon('grid') }}<span>Vue générale</span></a>
         {% endif %}
-        <a href="/business/{{ business.id }}/cashier" class="side-link {{ 'selected' if '/cashier' in path else '' }}">{{ icon('scan') }}<span>Mode caisse</span></a>
+        <a href="/business/{{ business.id }}/scanner" class="side-link {{ 'selected' if '/scanner' in path or '/sale' in path else '' }}">{{ icon('scan') }}<span>Scanner QR</span></a>
+        <a href="/business/{{ business.id }}/cashier" class="side-link {{ 'selected' if '/cashier' in path else '' }}">{{ icon('coins') }}<span>Mode caisse</span></a>
         {% if business.member_role=='owner' %}
         <a href="/business/{{ business.id }}/join-qr" class="side-link {{ 'selected' if '/join-qr' in path else '' }}">{{ icon('scan') }}<span>QR d’inscription</span></a>
         <a href="/business/{{ business.id }}/customers" class="side-link {{ 'selected' if '/customers' in path else '' }}">{{ icon('users') }}<span>Clients</span></a>
         <a href="/business/{{ business.id }}/rewards" class="side-link {{ 'selected' if '/rewards' in path else '' }}">{{ icon('gift') }}<span>Récompenses</span></a>
-        <div class="sidebar-section-label second-label">GESTION</div><a class="side-link {{ 'selected' if '/transactions' in path else '' }}" href="/business/{{ business.id }}/transactions">{{ icon('grid') }}<span>Transactions</span></a>
+        <div class="sidebar-section-label second-label">GESTION</div><a href="/business/{{ business.id }}/products" class="side-link {{ 'selected' if '/products' in path else '' }}">{{ icon('box') }}<span>Produits</span></a><a class="side-link {{ 'selected' if '/transactions' in path else '' }}" href="/business/{{ business.id }}/transactions">{{ icon('grid') }}<span>Transactions</span></a>
         <a href="/business/{{ business.id }}/settings" class="side-link {{ 'selected' if '/settings' in path else '' }}">{{ icon('settings') }}<span>Paramètres</span></a>
         {% endif %}
       {% else %}

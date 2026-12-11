@@ -1,0 +1,42 @@
+{% extends 'base.html' %}{% block title %}Récapitulatif{% endblock %}{% block content %}{% include 'business_nav.html' %}
+<div class="recap-layout">
+  <section class="card recap-card" aria-labelledby="recap-title">
+    <span class="eyebrow">ÉTAPE 03 · VÉRIFIER AVEC LE CLIENT</span>
+    <h2 id="recap-title">Récapitulatif de la transaction</h2>
+    <div class="recap-client"><div class="avatar">{{ client.name[:1]|upper }}</div><div><strong>{{ client.name }}</strong><span class="mono small muted">{{ client.card_code }}</span></div></div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th scope="col">Produit</th><th scope="col">Qté</th><th scope="col">Prix</th><th scope="col">Points</th></tr></thead>
+        <tbody>
+        {% for line in lines %}
+          <tr><td style="white-space:normal">{{ line.name }}</td><td>× {{ line.quantity }}</td>
+            <td>{{ '%.2f'|format(line.line_centimes/100) ~ ' DH' if line.line_centimes is not none else '—' }}</td>
+            <td class="positive">+{{ line.line_points }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <dl class="recap-totals">
+      <div><dt>Total payé</dt><dd>{{ '%.2f'|format(total/100) ~ ' DH' if total is not none else 'Non calculé (prix à compléter)' }}</dd></div>
+      <div><dt>Solde actuel</dt><dd>{{ client.points }} pts</dd></div>
+      <div class="recap-gain"><dt>Points gagnés</dt><dd>+{{ points }} pts</dd></div>
+      <div class="recap-new"><dt>Nouveau solde</dt><dd>{{ client.points + points }} pts</dd></div>
+    </dl>
+  </section>
+  <aside class="card recap-confirm">
+    <form method="post" action="/business/{{ business.id }}/sale/confirm" id="sale-confirm-form">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="customer_id" value="{{ client.id }}">
+      <input type="hidden" name="cart" value="{{ cart }}">
+      <input type="hidden" name="key" value="{{ key }}">
+      <input type="hidden" name="sig" value="{{ sig }}">
+      <label>Référence du ticket (facultatif)<input name="receipt_ref" maxlength="60" value="{{ receipt }}" placeholder="Ex. T-2026-0152" autocomplete="off"></label>
+      <p class="small muted">Si elle est saisie, une référence ne peut servir qu’une fois dans ce commerce.</p>
+      <button class="btn btn-primary btn-lg btn-full" id="sale-confirm-button">Confirmer la transaction · +{{ points }} pts</button>
+    </form>
+    <a class="btn btn-outline btn-full" href="/business/{{ business.id }}/sale?cid={{ client.id }}&cart={{ cart }}">← Modifier la commande</a>
+    <p class="small muted">Rien n’est enregistré avant la confirmation. Un double clic ne crédite jamais deux fois.</p>
+  </aside>
+</div>
+<script src="/static/sale.js" defer></script>
+{% endblock %}

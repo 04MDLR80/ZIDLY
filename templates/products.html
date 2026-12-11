@@ -1,0 +1,55 @@
+{% extends 'base.html' %}{% block title %}Produits{% endblock %}{% block content %}{% include 'business_nav.html' %}
+{% macro product_fields(p=none) %}
+  <label>Nom du produit<input name="name" maxlength="80" required value="{{ p.name if p else '' }}" placeholder="Ex. Burger classique"></label>
+  <label>Description (facultatif)<textarea name="description" maxlength="300" rows="2" placeholder="Ex. Steak, cheddar, sauce maison">{{ (p.description or '') if p else '' }}</textarea></label>
+  <div class="form-pair">
+    <label>Prix (DH)<input name="price" inputmode="decimal" required pattern="[0-9]{1,6}([.,][0-9]{1,2})?" value="{{ '%.2f'|format(p.price_centimes/100) if p and p.price_centimes is not none else '' }}" placeholder="Ex. 35.00"></label>
+    <label>Points par unité<input name="points" type="number" min="0" max="1000" step="1" required value="{{ p.points if p else '' }}" placeholder="Ex. 5"></label>
+  </div>
+  <label>Photo (facultatif, 2 Mo maximum)<input type="file" accept="image/png,image/jpeg,image/webp" data-image-file></label>
+  <input type="hidden" name="image" data-image-data>
+  {% if p and p.image_size %}<label class="check-row"><input type="checkbox" name="remove_image" value="1"> Retirer la photo actuelle</label>{% endif %}
+{% endmacro %}
+<div class="section-heading compact"><div><h2>Catalogue des produits</h2><p>Les produits actifs sont proposés dans « Scanner QR » et en Mode caisse. Les prix et les points sont toujours recalculés par le serveur.</p></div><a class="btn btn-outline" href="/business/{{ business.id }}/scanner">Ouvrir le scanner →</a></div>
+<div class="two-col wide-left">
+  <section class="card">
+    <div class="card-header"><div><span class="eyebrow">{{ products|length }} PRODUIT{{ 'S' if products|length > 1 else '' }}</span><h2>Vos produits</h2><p class="muted">Un produit désactivé n’est plus proposé à la vente ; les ventes passées restent intactes.</p></div></div>
+    <div class="product-admin-list">
+    {% for p in products %}
+      <article class="product-admin{{ '' if p.active else ' is-inactive' }}">
+        <div class="product-thumb">{% if p.image_size %}<img src="/business/{{ business.id }}/products/{{ p.id }}.jpg?v={{ p.image_size }}" alt="" width="64" height="64" loading="lazy">{% else %}<span>{{ p.name[:1]|upper }}</span>{% endif %}</div>
+        <div class="product-admin-main">
+          <strong>{{ p.name }}</strong>{% if not p.active %} <span class="chip">Désactivé</span>{% endif %}
+          {% if p.description %}<p class="small">{{ p.description }}</p>{% endif %}
+          <div class="product-meta">
+            {% if p.price_centimes is not none %}<span class="product-price">{{ '%.2f'|format(p.price_centimes/100) }} DH</span>{% else %}<span class="chip chip-red">Prix à compléter</span>{% endif %}
+            <span class="chip chip-green">{{ p.points }} pt{{ 's' if p.points > 1 else '' }} / unité</span>
+          </div>
+          <details class="reward-edit"><summary>Modifier</summary>
+            <form method="post" action="/business/{{ business.id }}/dishes" data-product-form>
+              <input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="dish_id" value="{{ p.id }}">
+              {{ product_fields(p) }}
+              <button class="btn btn-primary btn-sm">Enregistrer le produit</button>
+            </form>
+          </details>
+        </div>
+        <form method="post" action="/business/{{ business.id }}/dishes/{{ p.id }}/toggle"><input type="hidden" name="csrf" value="{{ csrf }}"><button class="btn btn-outline btn-sm">{{ 'Désactiver' if p.active else 'Réactiver' }}</button></form>
+      </article>
+    {% else %}
+      <p class="empty-row">Aucun produit pour le moment. Ajoutez votre premier produit avec le formulaire.</p>
+    {% endfor %}
+    </div>
+  </section>
+  <aside class="stack">
+    <section class="card" id="new-product"><span class="eyebrow">NOUVEAU PRODUIT</span><h2>Ajouter un produit</h2>
+      <form method="post" action="/business/{{ business.id }}/dishes" data-product-form style="margin-top:16px">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        {{ product_fields() }}
+        <button class="btn btn-primary btn-full">+ Ajouter le produit</button>
+      </form>
+    </section>
+    <div class="info-box"><strong>💡 Comment sont calculés les points ?</strong><p>Points de la vente = somme des quantités × points par unité. Exemple : 2 burgers à 5 points + 1 boisson à 2 points = 12 points.</p></div>
+  </aside>
+</div>
+<script src="/static/product-form.js" defer></script>
+{% endblock %}

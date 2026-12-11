@@ -1,7 +1,8 @@
 """Modules de gestion ZIDLY, sur les mêmes règles de séparation des commerces."""
 import csv, io, re, base64, binascii
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlencode
 from fastapi import Request, HTTPException
 from fastapi.responses import Response
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -9,6 +10,26 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 class Invalid(ValueError):
     """Erreur de saisie affichée en message sur le formulaire d'origine."""
+
+
+def decode_image(raw, box, fmt):
+    """Image PNG/JPEG/WebP reçue en base64, réduite pour tenir dans `box`.
+    Le fichier est toujours ré-encodé (PNG ou JPEG) : rien n'est servi tel qu'envoyé."""
+    try:
+        blob = base64.b64decode(raw, validate=True)
+        with Image.open(io.BytesIO(blob)) as image:
+            if image.format not in ('PNG', 'JPEG', 'WEBP') or image.width * image.height > 4000000:
+                raise ValueError
+            image = ImageOps.contain(ImageOps.exif_transpose(image).convert('RGBA'), box)
+    except (ValueError, OSError, Image.DecompressionBombError, binascii.Error):
+        raise Invalid('Image PNG/JPEG/WebP invalide.')
+    if fmt == 'JPEG':
+        flat = Image.new('RGB', image.size, (255, 255, 255))
+        flat.paste(image, mask=image.getchannel('A'))
+        image = flat
+    buf = io.BytesIO()
+    image.save(buf, fmt, **({'quality': 84, 'optimize': True} if fmt == 'JPEG' else {}))
+    return buf.getvalue()
 
 
 def install(g):
@@ -33,12 +54,36 @@ def install(g):
         writer.writerows([[safe(x) for x in row] for row in rows])
         return Response('\ufeff'+stream.getvalue(),media_type='text/csv; charset=utf-8',headers={'Content-Disposition':f'attachment; filename="{filename}"','Cache-Control':'no-store'})
 
+    def ledger_filters(bid, start, end, query):
+        # Filtres de l'historique : dates incluses (heure UTC) et client (nom, carte, téléphone).
+        sql, params = ['l.business_id=?'], [bid]
+        if start:
+            sql.append('l.created_at>=?'); params.append(valid_date(start))
+        if end:
+            sql.append('l.created_at<?'); params.append((date.fromisoformat(valid_date(end))+timedelta(days=1)).isoformat())
+        query = query.strip()[:80]
+        if query:
+            pattern = '%'+query.lower().replace('!','!!').replace('%','!%').replace('_','!_')+'%'
+            sql.append("(LOWER(c.name) LIKE ? ESCAPE '!' OR LOWER(c.card_code) LIKE ? ESCAPE '!' OR c.phone LIKE ? ESCAPE '!')")
+            params += [pattern, pattern, pattern]
+        return ' AND '.join(sql), params
+
+    def ledger_rows(c, bid, start, end, query, limit):
+        where, params = ledger_filters(bid, start, end, query)
+        rows = [dict(r) for r in c.execute(f'''SELECT l.*,c.name customer_name,c.card_code,u.name actor_name,r.reason
+            FROM ledger l JOIN customers c ON c.id=l.customer_id JOIN users u ON u.id=l.actor_user_id
+            LEFT JOIN reversals r ON r.ledger_id=l.id WHERE {where} ORDER BY l.id DESC LIMIT {int(limit)}''', tuple(params))]
+        return g['attach_items'](c, rows)
+
     @app.get('/business/{bid}/transactions')
-    def transactions(req:Request,bid:int):
+    def transactions(req:Request,bid:int,start:str='',end:str='',q:str=''):
         _,b=access(req,bid,owner=True)
-        with connection() as c:
-            rows=c.execute('''SELECT l.*,c.name customer_name,u.name actor_name,r.reason FROM ledger l JOIN customers c ON c.id=l.customer_id JOIN users u ON u.id=l.actor_user_id LEFT JOIN reversals r ON r.ledger_id=l.id WHERE l.business_id=? ORDER BY l.id DESC LIMIT 500''',(bid,)).fetchall()
-        return render(req,'transactions.html',business=b,rows=rows)
+        filters={'start':start[:10],'end':end[:10],'q':q.strip()[:80]}
+        try:
+            with connection() as c: rows=ledger_rows(c,bid,start,end,q,500)
+        except Invalid as err: return refuse(req,str(err),f'/business/{bid}/transactions')
+        return render(req,'transactions.html',business=b,rows=rows,filters=filters,
+                      export_query=urlencode({k:v for k,v in filters.items() if v}))
 
     @app.post('/business/{bid}/transactions/{lid}/reverse')
     def reverse(req:Request,bid:int,lid:int):
@@ -60,15 +105,20 @@ def install(g):
         flash(req,'Transaction annulée, historique conservé.'); return redirect(back)
 
     @app.get('/business/{bid}/export/{kind}.csv')
-    def export(req:Request,bid:int,kind:str):
+    def export(req:Request,bid:int,kind:str,start:str='',end:str='',q:str=''):
         access(req,bid,owner=True)
         with connection() as c:
             if kind=='clients':
                 rows=c.execute('SELECT id,name,phone,points,lifetime_points,created_at FROM customers WHERE business_id=? ORDER BY id',(bid,)).fetchall()
                 return csv_file('clients.csv',['ID','Nom','Téléphone','Points','Cumul','Création'],rows)
             if kind=='transactions':
-                rows=c.execute('SELECT l.id,l.customer_id,l.kind,l.points_delta,l.amount_centimes,l.receipt_ref,l.created_at,r.reason FROM ledger l LEFT JOIN reversals r ON r.ledger_id=l.id WHERE l.business_id=? ORDER BY l.id',(bid,)).fetchall()
-                return csv_file('transactions.csv',['ID','Client','Type','Points','Montant (centimes)','Ticket','Date','Motif annulation'],rows)
+                # Mêmes filtres que l'écran ; colonnes d'origine conservées, détails ajoutés à la fin.
+                try: rows=ledger_rows(c,bid,start,end,q,100000)
+                except Invalid as err: return refuse(req,str(err),f'/business/{bid}/transactions')
+                rows.reverse()
+                return csv_file('transactions.csv',['ID','Client','Type','Points','Montant (centimes)','Ticket','Date','Motif annulation','Nom du client','Employé','Produits'],
+                                [[t['id'],t['customer_id'],t['kind'],t['points_delta'],t['amount_centimes'],t['receipt_ref'],t['created_at'],t['reason'],
+                                  t['customer_name'],t['actor_name'],', '.join(f"{i['quantity']} x {i['name']}" for i in t['items'])] for t in rows])
         raise HTTPException(404,'Export inconnu.')
 
     @app.post('/business/{bid}/staff/{uid}/toggle')
@@ -87,12 +137,8 @@ def install(g):
         raw=str(f.get('logo','')); logo=None
         if raw:
             if len(raw)>2800000: return refuse(req,'Logo trop volumineux (2 Mo maximum).',back)
-            try:
-                blob=base64.b64decode(raw,validate=True)
-                with Image.open(io.BytesIO(blob)) as image:
-                    if image.format not in ('PNG','JPEG','WEBP') or image.width*image.height>4000000: raise ValueError
-                    image=ImageOps.contain(image.convert('RGBA'),(256,256)); buf=io.BytesIO(); image.save(buf,'PNG'); logo=buf.getvalue()
-            except (ValueError,OSError,Image.DecompressionBombError,binascii.Error): return refuse(req,'Image PNG/JPEG/WebP invalide.',back)
+            try: logo=decode_image(raw,(256,256),'PNG')
+            except Invalid as err: return refuse(req,str(err),back)
         with connection() as c:
             if logo is not None or f.get('remove_logo') == '1':
                 c.execute('UPDATE businesses SET brand_color=?, logo_png=? WHERE id=?', (color, logo, bid))
