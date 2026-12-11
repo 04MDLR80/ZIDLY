@@ -4,6 +4,7 @@
 !app.py
 !final_modules.py
 !postgres_db.py
+!sales_module.py
 !templates/
 !templates/**
 !static/

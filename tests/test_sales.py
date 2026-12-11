@@ -51,6 +51,21 @@ def png_b64(size=(900, 600), color=(200, 40, 40)):
     return base64.b64encode(buf.getvalue()).decode()
 
 
+# ---- Image Docker ----
+
+def test_docker_image_ships_every_local_module():
+    # Un module importé par app.py mais absent de l'image ferait échouer le démarrage en production.
+    root = zidly.ROOT
+    source = (root / 'app.py').read_text(encoding='utf-8')
+    local = {name for name in re.findall(r'^\s*from (\w+) import', source, re.M) if (root / f'{name}.py').is_file()}
+    assert {'final_modules', 'postgres_db', 'sales_module'} <= local
+    dockerfile = (root / 'Dockerfile').read_text(encoding='utf-8')
+    ignore = (root / '.dockerignore').read_text(encoding='utf-8').split()
+    for name in local:
+        assert re.search(rf'^COPY .*\b{name}\.py\b', dockerfile, re.M), f'{name}.py absent du Dockerfile'
+        assert f'!{name}.py' in ignore, f'{name}.py exclu par .dockerignore'
+
+
 # ---- Base de données ----
 
 def test_migration_keeps_existing_dishes_and_ledger(tmp_path, monkeypatch):
