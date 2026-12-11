@@ -100,11 +100,13 @@ def install(g):
                 c.execute('ROLLBACK'); raise HTTPException(404,'Transaction introuvable.')
             if c.execute('SELECT 1 FROM reversals WHERE ledger_id=?',(lid,)).fetchone():
                 c.execute('ROLLBACK'); return refuse(req,'Transaction déjà annulée.',back)
-            delta=row['points_delta']; lifetime=delta if row['kind']=='earn' else 0
-            result=c.execute('UPDATE customers SET points=points-?,lifetime_points=lifetime_points-? WHERE id=? AND business_id=? AND points-?>=0 AND lifetime_points-?>=0',(delta,lifetime,row['customer_id'],bid,delta,lifetime))
-            if result.rowcount!=1:
+            # Opération compensatrice : l'opération d'origine reste intacte dans le registre.
+            delta=-row['points_delta']; lifetime=delta if row['kind']=='earn' else 0
+            balances=g['move_points'](c,bid,row['customer_id'],delta,lifetime)
+            if not balances:
                 c.execute('ROLLBACK'); return refuse(req,'Annulation impossible : les points ont déjà été dépensés.',back)
-            c.execute('INSERT INTO reversals VALUES(?,?,?,?)',(lid,u['id'],reason,now())); c.execute('COMMIT')
+            c.execute('INSERT INTO reversals(ledger_id,actor_user_id,reason,created_at,points_delta,balance_before,balance_after) '
+                      'VALUES(?,?,?,?,?,?,?)',(lid,u['id'],reason,now(),delta,*balances)); c.execute('COMMIT')
         flash(req,'Transaction annulée, historique conservé.'); return redirect(back)
 
     @app.get('/business/{bid}/export/{kind}.csv')

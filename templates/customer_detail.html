@@ -27,7 +27,7 @@
   <div class="card-header"><div><span class="eyebrow">HISTORIQUE</span><h2>Opérations de ce client</h2><p class="muted">Les 200 dernières opérations, annulations comprises.</p></div></div>
   <div class="table-wrap">
     <table>
-      <thead><tr><th>Date</th><th>Opération</th><th>Montant</th><th>Points</th><th>Employé</th><th>Statut</th></tr></thead>
+      <thead><tr><th>Date</th><th>Opération</th><th>Montant</th><th>Points</th><th>Solde après</th><th>Employé</th><th>Statut</th></tr></thead>
       <tbody>
       {% for t in history %}
         <tr>
@@ -35,11 +35,12 @@
           <td>{% if t.kind == 'earn' %}Achat{% if t['items'] %}<div class="muted small history-items">{% for i in t['items'] %}{{ i.quantity }} × {{ i.name }}{{ ', ' if not loop.last else '' }}{% endfor %}</div>{% endif %}{% if t.receipt_ref %}<div class="muted small">Ticket {{ t.receipt_ref }}</div>{% endif %}{% else %}Récompense{% if t.reward_name %}<div class="muted small">{{ t.reward_name }}</div>{% endif %}{% endif %}</td>
           <td>{{ '%.2f'|format(t.amount_centimes/100) ~ ' DH' if t.amount_centimes else '—' }}</td>
           <td><strong class="{{ 'positive' if t.points_delta > 0 else 'negative' }}">{{ '+' if t.points_delta > 0 else '' }}{{ t.points_delta }} pts</strong></td>
+          <td>{{ t.balance_after if t.balance_after is not none else '—' }}{% if t.reversal_balance_after is not none %}<div class="muted small">{{ t.reversal_balance_after }} après annulation</div>{% endif %}</td>
           <td>{{ t.actor_name }}</td>
           <td>{% if t.reason %}<span class="chip chip-red">Annulée</span> <span class="small muted">{{ t.reason }}</span>{% else %}<span class="chip chip-green">Validée</span>{% endif %}</td>
         </tr>
       {% else %}
-        <tr><td colspan="6" class="empty-row">Aucune opération pour ce client. Ouvrez le mode caisse pour créditer son premier achat.</td></tr>
+        <tr><td colspan="7" class="empty-row">Aucune opération pour ce client. Ouvrez le mode caisse pour créditer son premier achat.</td></tr>
       {% endfor %}
       </tbody>
     </table>

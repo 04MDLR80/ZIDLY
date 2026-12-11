@@ -160,10 +160,96 @@ def products_and_sales_1_2(s):
           'ON ledger(business_id, idempotency_key) WHERE idempotency_key IS NOT NULL')
 
 
+# ---- 3 · Registre de points v2 : soldes, annulation chiffrée, garde-fous en base ----
+
+IMMUTABLE_TABLES = ('ledger', 'ledger_items', 'reversals')
+LEDGER_MESSAGE = 'ZIDLY : le registre des points ne se modifie pas ; enregistrez une opération compensatrice.'
+
+SQLITE_GUARDS = {
+    # Le client d'une opération appartient au commerce de l'opération ; le solde après = avant + mouvement.
+    'ledger_insert_guard': '''CREATE TRIGGER IF NOT EXISTS ledger_insert_guard BEFORE INSERT ON ledger
+ WHEN NOT EXISTS (SELECT 1 FROM customers WHERE id=NEW.customer_id AND business_id=NEW.business_id)
+   OR (NEW.balance_after IS NOT NULL AND (NEW.balance_before IS NULL OR NEW.balance_after <> NEW.balance_before + NEW.points_delta))
+ BEGIN SELECT RAISE(ABORT, 'ZIDLY : opération incohérente (client, commerce ou solde).'); END''',
+    # Un produit vendu appartient au commerce de la vente.
+    'ledger_items_insert_guard': '''CREATE TRIGGER IF NOT EXISTS ledger_items_insert_guard BEFORE INSERT ON ledger_items
+ WHEN NOT EXISTS (SELECT 1 FROM ledger l JOIN dishes d ON d.business_id=l.business_id WHERE l.id=NEW.ledger_id AND d.id=NEW.dish_id)
+ BEGIN SELECT RAISE(ABORT, 'ZIDLY : produit étranger à ce commerce.'); END''',
+    # Une annulation compense exactement l'opération d'origine.
+    'reversals_insert_guard': '''CREATE TRIGGER IF NOT EXISTS reversals_insert_guard BEFORE INSERT ON reversals
+ WHEN NEW.points_delta IS NOT NULL AND (
+   NEW.points_delta <> -(SELECT points_delta FROM ledger WHERE id=NEW.ledger_id)
+   OR NEW.balance_before IS NULL OR NEW.balance_after IS NULL OR NEW.balance_after <> NEW.balance_before + NEW.points_delta)
+ BEGIN SELECT RAISE(ABORT, 'ZIDLY : annulation incohérente.'); END''',
+}
+
+POSTGRES_GUARDS = [
+    f'''CREATE OR REPLACE FUNCTION zidly_registry_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN RAISE EXCEPTION '{LEDGER_MESSAGE}'; END $$''',
+    '''CREATE OR REPLACE FUNCTION zidly_ledger_insert_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM customers WHERE id = NEW.customer_id AND business_id = NEW.business_id)
+     OR (NEW.balance_after IS NOT NULL AND (NEW.balance_before IS NULL OR NEW.balance_after <> NEW.balance_before + NEW.points_delta)) THEN
+    RAISE EXCEPTION 'ZIDLY : opération incohérente (client, commerce ou solde).';
+  END IF;
+  RETURN NEW;
+END $$''',
+    '''CREATE OR REPLACE FUNCTION zidly_ledger_items_insert_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM ledger l JOIN dishes d ON d.business_id = l.business_id
+                 WHERE l.id = NEW.ledger_id AND d.id = NEW.dish_id) THEN
+    RAISE EXCEPTION 'ZIDLY : produit étranger à ce commerce.';
+  END IF;
+  RETURN NEW;
+END $$''',
+    '''CREATE OR REPLACE FUNCTION zidly_reversals_insert_guard() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.points_delta IS NOT NULL AND (
+     NEW.points_delta <> -(SELECT points_delta FROM ledger WHERE id = NEW.ledger_id)
+     OR NEW.balance_before IS NULL OR NEW.balance_after IS NULL
+     OR NEW.balance_after <> NEW.balance_before + NEW.points_delta) THEN
+    RAISE EXCEPTION 'ZIDLY : annulation incohérente.';
+  END IF;
+  RETURN NEW;
+END $$''',
+]
+
+
+def ledger_v2(s):
+    # Colonnes vides pour l'historique existant : seules les nouvelles opérations les remplissent.
+    s.add_column('ledger', 'balance_before', 'INTEGER')
+    s.add_column('ledger', 'balance_after', 'INTEGER')
+    s.add_column('reversals', 'points_delta', 'INTEGER')
+    s.add_column('reversals', 'balance_before', 'INTEGER')
+    s.add_column('reversals', 'balance_after', 'INTEGER')
+    if s.postgres:
+        for statement in POSTGRES_GUARDS:
+            s.run(statement)
+        for table in IMMUTABLE_TABLES:
+            s.run(f'DROP TRIGGER IF EXISTS {table}_immutable ON {table}')
+            s.run(f'CREATE TRIGGER {table}_immutable BEFORE UPDATE OR DELETE ON {table} '
+                  'FOR EACH ROW EXECUTE FUNCTION zidly_registry_immutable()')
+            s.run(f'DROP TRIGGER IF EXISTS {table}_no_truncate ON {table}')
+            s.run(f'CREATE TRIGGER {table}_no_truncate BEFORE TRUNCATE ON {table} '
+                  'FOR EACH STATEMENT EXECUTE FUNCTION zidly_registry_immutable()')
+        for table in IMMUTABLE_TABLES:
+            s.run(f'DROP TRIGGER IF EXISTS {table}_insert_guard ON {table}')
+            s.run(f'CREATE TRIGGER {table}_insert_guard BEFORE INSERT ON {table} '
+                  f'FOR EACH ROW EXECUTE FUNCTION zidly_{table}_insert_guard()')
+        return
+    for table in IMMUTABLE_TABLES:
+        for action in ('UPDATE', 'DELETE'):
+            s.run(f"CREATE TRIGGER IF NOT EXISTS {table}_no_{action.lower()} BEFORE {action} ON {table} "
+                  f"BEGIN SELECT RAISE(ABORT, '{LEDGER_MESSAGE}'); END")
+    for statement in SQLITE_GUARDS.values():
+        s.run(statement)
+
+
 # Numéro, description, étape. Ajouter à la fin uniquement ; ne jamais renuméroter.
 MIGRATIONS = [
     (1, 'Schéma ZIDLY 1.1', schema_1_1),
     (2, 'ZIDLY 1.2 : produits, ventes par produits, idempotence', products_and_sales_1_2),
+    (3, 'Registre v2 : soldes, annulations chiffrées, registre non modifiable', ledger_v2),
 ]
 LATEST = MIGRATIONS[-1][0]
 

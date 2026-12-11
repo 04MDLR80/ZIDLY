@@ -1,0 +1,11 @@
+{% extends 'base.html' %}{% block title %}Contrôle des soldes{% endblock %}{% block content %}
+<div class="section-heading"><div><div class="eyebrow">ZIDLY / CENTRE DE CONTRÔLE</div><h1>Contrôle des soldes</h1><p>Chaque solde client est comparé au registre des points : achats, échanges et annulations. Rien n’est corrigé automatiquement.</p></div></div>
+{% if anomalies %}
+<div class="alert alert-danger" role="alert"><span>{{ anomalies|length }} carte{{ 's' if anomalies|length > 1 }} sur {{ checked }} ne correspond{{ 'ent' if anomalies|length > 1 }} pas au registre. Ne corrigez pas le solde directement : identifiez la cause, puis enregistrez une opération compensatrice.</span></div>
+<section class="card"><div class="table-wrap"><table><thead><tr><th scope="col">Commerce</th><th scope="col">Carte n°</th><th scope="col">Solde</th><th scope="col">Selon le registre</th><th scope="col">Cumul</th><th scope="col">Cumul selon le registre</th></tr></thead><tbody>
+{% for a in anomalies %}<tr><td>{{ a.business_name }}</td><td>#{{ a.id }}</td><td><strong>{{ a.points }}</strong></td><td>{{ a.expected_points }}</td><td>{{ a.lifetime_points }}</td><td>{{ a.expected_lifetime }}</td></tr>{% endfor %}
+</tbody></table></div></section>
+{% else %}
+<div class="alert alert-success" role="status"><span>Les {{ checked }} soldes correspondent au registre.</span></div>
+{% endif %}
+{% endblock %}

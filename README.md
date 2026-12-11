@@ -42,7 +42,7 @@ Pour le test PostgreSQL, définissez `ZIDLY_TEST_DATABASE_URL` sur une base **de
 
 - `/health` vérifie que le serveur HTTP répond. `/ready` vérifie que l’application peut interroger la base.
 - En local, `python backup.py` crée une sauvegarde SQLite cohérente. Le cloud nécessite une sauvegarde PostgreSQL et un essai de restauration séparé.
-- Le schéma évolue par migrations numérotées (`migrations.py`), appliquées au démarrage. `python app.py --migrations` affiche leur état sans rien modifier. Avant tout déploiement, suivez [SAUVEGARDE_ET_MIGRATIONS.md](SAUVEGARDE_ET_MIGRATIONS.md) : sauvegarde, essai sur une copie et retour arrière.
+- Le schéma évolue par migrations numérotées (`migrations.py`), appliquées au démarrage. `python app.py --migrations` affiche leur état sans rien modifier. `python app.py --reconcile` vérifie que chaque solde correspond au registre des points. Avant tout déploiement, suivez [SAUVEGARDE_ET_MIGRATIONS.md](SAUVEGARDE_ET_MIGRATIONS.md) : sauvegarde, essai sur une copie et retour arrière.
 - Une réinitialisation opérateur est possible avec `python app.py --reset-password`. Elle révoque les sessions du compte. Vérifiez l’identité du demandeur avant de l’exécuter.
 - La connexion directe au serveur et la documentation API interactive sont réservées aux configurations appropriées. Configurez un proxy HTTPS avec sa liste d’adresses de confiance.
 

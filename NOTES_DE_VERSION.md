@@ -15,6 +15,14 @@
 
 Après le déploiement, consultez dans les journaux l’événement `auth.login` : `forwarded_hops` doit valoir 1 pour un visiteur ordinaire. S’il vaut 2, réglez `ZIDLY_PROXY_HOPS=2`.
 
+**Registre des points — lot C**
+- Chaque achat, échange et annulation enregistre le solde avant et après. L’historique d’un client affiche le solde après chaque opération.
+- Une annulation est une opération compensatrice chiffrée : l’opération d’origine reste intacte.
+- Le registre (`ledger`, `ledger_items`, `reversals`) ne peut plus être modifié ni supprimé, même directement en base. La base refuse aussi une opération dont le client ou le produit appartient à un autre commerce, ou dont le solde est incohérent.
+- Tous les mouvements de points passent par une seule fonction (`move_points`).
+- Contrôle des soldes : page administrateur et commande `python app.py --reconcile`, en lecture seule.
+- Les opérations antérieures à cette version n’ont pas de solde avant/après (affiché « — »).
+
 **Base de données — lot B**
 - Migrations numérotées (`migrations.py`), chacune dans sa transaction et inscrite dans la nouvelle table `schema_migrations`. Une base 1.1 existante est reprise telle quelle (migration 1), puis complétée (migration 2).
 - L’application refuse de démarrer sur une base migrée par une version plus récente du code.

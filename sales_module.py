@@ -185,15 +185,16 @@ def install(g):
         if receipt and c.execute("SELECT 1 FROM ledger WHERE business_id=? AND receipt_ref=? AND kind='earn'",
                                  (bid, receipt)).fetchone():
             return 'refused', 'Cette référence de ticket a déjà été enregistrée. Aucun point ajouté.'
+        balances = g['move_points'](c, bid, cid, points, points)
+        if not balances:
+            raise HTTPException(404, 'Client introuvable dans ce commerce.')
         lid = c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,amount_centimes,
-            receipt_ref,idempotency_key,created_at) VALUES (?,?,?,?,?,?,?,?,?)''',
-                        (bid, cid, uid, 'earn', points, total, receipt, key, now())).lastrowid
+            receipt_ref,idempotency_key,balance_before,balance_after,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                        (bid, cid, uid, 'earn', points, total, receipt, key, *balances, now())).lastrowid
         for line in lines:
             c.execute('''INSERT INTO ledger_items(ledger_id,dish_id,quantity,name,unit_price_centimes,unit_points,line_points)
                 VALUES (?,?,?,?,?,?,?)''', (lid, line['dish_id'], line['quantity'], line['name'],
                                             line['unit_price_centimes'], line['unit_points'], line['line_points']))
-        c.execute('UPDATE customers SET points=points+?, lifetime_points=lifetime_points+? WHERE id=? AND business_id=?',
-                  (points, points, cid, bid))
         return 'created', lid
 
     @app.post('/business/{bid}/sale/confirm')

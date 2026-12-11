@@ -25,7 +25,7 @@
     {% if user.role=='admin' %}
       <a href="/admin" class="side-link {{ 'selected' if path=='/admin' else '' }}">{{ icon('grid') }}<span>Vue générale</span></a>
       <a href="/admin#businesses" class="side-link">{{ icon('store') }}<span>Établissements</span></a>
-      <a href="/admin/subscriptions" class="side-link">{{ icon('grid') }}<span>Abonnements</span></a><a href="/admin#new-business" class="side-link">{{ icon('plus-square') }}<span>Ajouter un commerce</span></a>
+      <a href="/admin/subscriptions" class="side-link">{{ icon('grid') }}<span>Abonnements</span></a><a href="/admin/integrity" class="side-link {{ 'selected' if path=='/admin/integrity' else '' }}">{{ icon('grid') }}<span>Contrôle des soldes</span></a><a href="/admin#new-business" class="side-link">{{ icon('plus-square') }}<span>Ajouter un commerce</span></a>
     {% elif user.role=='merchant' %}
       {% if business %}
         {% if business.member_role=='owner' %}

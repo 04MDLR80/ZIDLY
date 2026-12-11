@@ -148,6 +148,42 @@ templates.env.globals['privacy_url'] = privacy_url if privacy_enabled else ''
 # Clé aléatoire d'un formulaire de points : un double envoi n'est enregistré qu'une fois.
 IDEMPOTENCY_KEY = re.compile(r'[A-Za-z0-9_-]{20,64}')
 
+
+def move_points(c, business_id, customer_id, delta, lifetime_delta):
+    """Seul point de modification d'un solde. À appeler dans une transaction ouverte
+    (BEGIN IMMEDIATE), juste avant d'écrire l'opération dans le registre.
+    Renvoie (solde avant, solde après), ou None si le client n'est pas dans ce commerce
+    ou si le solde (ou le cumul) deviendrait négatif. Rien n'est modifié dans ce cas."""
+    row = c.execute('SELECT points, lifetime_points FROM customers WHERE id=? AND business_id=?',
+                    (customer_id, business_id)).fetchone()
+    if not row or row[0] + delta < 0 or row[1] + lifetime_delta < 0:
+        return None
+    before, after = row[0], row[0] + delta
+    updated = c.execute('UPDATE customers SET points=?, lifetime_points=lifetime_points+? '
+                        'WHERE id=? AND business_id=? AND points=?',
+                        (after, lifetime_delta, customer_id, business_id, before))
+    if updated.rowcount != 1:
+        # Impossible sous le verrou de la transaction : on refuse plutôt que d'écrire un solde faux.
+        raise RuntimeError('Solde modifié pendant l’opération.')
+    return before, after
+
+
+def reconcile(c, business_id=None):
+    """Lecture seule. Clients dont le solde ou le cumul ne correspond pas au registre.
+    Solde attendu = somme des opérations + somme des annulations (compensations).
+    Cumul attendu = somme des achats non annulés."""
+    where, params = ('WHERE c.business_id=?', (business_id,)) if business_id else ('', ())
+    rows = c.execute(f'''SELECT * FROM (SELECT c.id, c.business_id, b.name AS business_name, c.points, c.lifetime_points,
+          COALESCE((SELECT SUM(l.points_delta) FROM ledger l WHERE l.customer_id=c.id), 0)
+          + COALESCE((SELECT SUM(COALESCE(r.points_delta, -l.points_delta)) FROM reversals r
+                      JOIN ledger l ON l.id=r.ledger_id WHERE l.customer_id=c.id), 0) AS expected_points,
+          COALESCE((SELECT SUM(l.points_delta) FROM ledger l WHERE l.customer_id=c.id AND l.kind='earn'
+                    AND NOT EXISTS (SELECT 1 FROM reversals r WHERE r.ledger_id=l.id)), 0) AS expected_lifetime
+        FROM customers c JOIN businesses b ON b.id=c.business_id {where}) AS t
+        WHERE points <> expected_points OR lifetime_points <> expected_lifetime
+        ORDER BY business_id, id''', params)
+    return [dict(r) for r in rows]
+
 db_pool = None
 
 
@@ -571,6 +607,17 @@ def admin(req:Request):
                 'rewards':c.execute("SELECT COUNT(*) FROM ledger WHERE kind='redeem' AND id NOT IN (SELECT ledger_id FROM reversals)").fetchone()[0]}
     return render(req,'admin.html',companies=companies,stats=stats)
 
+@app.get('/admin/integrity', response_class=HTMLResponse)
+def admin_integrity(req:Request):
+    # Rapprochement des soldes avec le registre, sans rien corriger automatiquement.
+    require(req,'admin')
+    with connection() as c:
+        anomalies=reconcile(c)
+        checked=c.execute('SELECT COUNT(*) FROM customers').fetchone()[0]
+    if anomalies:
+        log_event('ledger.reconcile_mismatch', logging.WARNING, customers=len(anomalies))
+    return render(req,'admin_integrity.html',anomalies=anomalies,checked=checked,page_title='Contrôle des soldes')
+
 def slugify(name):
     # « Crêperie L'Étoile » -> « creperie-l-etoile » : lien d'inscription lisible.
     plain = unicodedata.normalize('NFKD', name).encode('ascii', 'ignore').decode('ascii')
@@ -754,17 +801,17 @@ def earn_points(req:Request,bid:int):
     with connection() as c:
         try:
             c.execute('BEGIN IMMEDIATE')
-            row=c.execute('SELECT id FROM customers WHERE business_id=? AND id=?',(bid,cid)).fetchone()
-            if not row:
-                c.execute('ROLLBACK');raise HTTPException(404,'Client introuvable dans ce commerce.')
             earned = (centimes * b['points_per_10mad']) // 1000
             if not 1 <= earned <= 100000:
                 c.execute('ROLLBACK')
                 flash(req, 'La commande doit rapporter entre 1 et 100 000 points.', 'error')
                 return redirect(back)
-            c.execute('UPDATE customers SET points=points+?, lifetime_points=lifetime_points+? WHERE id=?',(earned,earned,cid))
-            c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,amount_centimes,receipt_ref,created_at)
-               VALUES (?,?,?,?,?,?,?,?)''',(bid,cid,u['id'],'earn',earned,centimes,receipt,now()))
+            balances = move_points(c, bid, cid, earned, earned)
+            if not balances:
+                c.execute('ROLLBACK');raise HTTPException(404,'Client introuvable dans ce commerce.')
+            c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,amount_centimes,receipt_ref,
+               balance_before,balance_after,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)''',
+                      (bid,cid,u['id'],'earn',earned,centimes,receipt,*balances,now()))
             c.execute('COMMIT')
         except INTEGRITY_ERRORS:
             c.execute('ROLLBACK')
@@ -797,14 +844,14 @@ def redeem_points(req:Request,bid:int):
             reward=c.execute('SELECT * FROM rewards WHERE id=? AND business_id=? AND active=1',(rid,bid)).fetchone()
             if not reward:
                 c.execute('ROLLBACK');raise HTTPException(404,'Récompense introuvable.')
-            cur=c.execute('UPDATE customers SET points=points-? WHERE id=? AND business_id=? AND points>=?',
-                          (reward['cost'],cid,bid,reward['cost']))
-            if cur.rowcount!=1:
+            balances=move_points(c,bid,cid,-reward['cost'],0)
+            if not balances:
                 c.execute('ROLLBACK')
                 flash(req,'Points insuffisants ou client introuvable.','error')
                 return redirect(back)
-            c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,reward_id,reward_name,idempotency_key,created_at)
-                VALUES (?,?,?,?,?,?,?,?,?)''',(bid,cid,u['id'],'redeem',-reward['cost'],rid,reward['name'],key,now()))
+            c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,reward_id,reward_name,idempotency_key,
+                balance_before,balance_after,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+                      (bid,cid,u['id'],'redeem',-reward['cost'],rid,reward['name'],key,*balances,now()))
             c.execute('COMMIT')
         except INTEGRITY_ERRORS:
             # Deux envois simultanés : l'index unique n'en garde qu'un.
@@ -861,7 +908,8 @@ def customer_detail(req: Request, bid: int, cid: int):
             MAX(created_at) AS last_visit FROM ledger WHERE business_id=? AND customer_id=? AND kind='earn'
             AND id NOT IN (SELECT ledger_id FROM reversals)''', (bid, cid)).fetchone()
         history = [dict(r) for r in c.execute('''SELECT l.id,l.kind,l.points_delta,l.amount_centimes,l.receipt_ref,
-            l.created_at,u.name AS actor_name,COALESCE(l.reward_name,rw.name) AS reward_name,r.reason
+            l.created_at,l.balance_after,u.name AS actor_name,COALESCE(l.reward_name,rw.name) AS reward_name,r.reason,
+            r.balance_after AS reversal_balance_after
             FROM ledger l JOIN users u ON u.id=l.actor_user_id LEFT JOIN rewards rw ON rw.id=l.reward_id
             LEFT JOIN reversals r ON r.ledger_id=l.id
             WHERE l.business_id=? AND l.customer_id=? ORDER BY l.id DESC LIMIT 200''', (bid, cid))]
@@ -1424,9 +1472,10 @@ def seed_demo():
                                     (b2,'ZDL-DEMOMARINA01',12,'0600000002')]:
             cid=c.execute('''INSERT INTO customers(business_id,name,phone,linked_user_id,card_code,points,lifetime_points,created_at)
                 VALUES (?,?,?,?,?,?,?,?)''',(bid,'Amina Cliente',phone,ids['amina@demo.zidly.local'],code,points,points,now())).lastrowid
-            c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,amount_centimes,created_at)
-                 VALUES (?,?,?,?,?,?,?)''',(bid,cid,ids['snack@demo.zidly.local' if bid==b1 else 'cafe@demo.zidly.local'],
-                                                'earn',points,points*1000,now()))
+            c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,amount_centimes,
+                 balance_before,balance_after,created_at) VALUES (?,?,?,?,?,?,?,?,?)''',
+                      (bid,cid,ids['snack@demo.zidly.local' if bid==b1 else 'cafe@demo.zidly.local'],
+                       'earn',points,points*1000,0,points,now()))
         c.execute('COMMIT')
     print('Démo installée : mot de passe pour tous les comptes = DemoZidly2026!')
 
@@ -1443,6 +1492,16 @@ if __name__=='__main__':
         for version, name, applied_at in rows:
             print(f'{version:>3}  {"appliquée le " + applied_at if applied_at else "EN ATTENTE":<36} {name}')
         raise SystemExit(0)
+    if '--reconcile' in sys.argv:
+        # Lecture seule : code de sortie 1 si un solde ne correspond pas au registre (supervision).
+        with connection() as c:
+            anomalies = reconcile(c)
+            checked = c.execute('SELECT COUNT(*) FROM customers').fetchone()[0]
+        for a in anomalies:
+            print(f'Commerce {a["business_id"]} · carte #{a["id"]} : solde {a["points"]} / registre {a["expected_points"]}, '
+                  f'cumul {a["lifetime_points"]} / registre {a["expected_lifetime"]}')
+        print(f'{checked} cartes contrôlées, {len(anomalies)} écart(s).')
+        raise SystemExit(1 if anomalies else 0)
     init_db()
     if '--create-admin' in sys.argv:
         email=input('Email administrateur : ').strip().lower()
