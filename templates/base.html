@@ -36,7 +36,7 @@
         <a href="/business/{{ business.id }}/join-qr" class="side-link {{ 'selected' if '/join-qr' in path else '' }}">{{ icon('scan') }}<span>QR d’inscription</span></a>
         <a href="/business/{{ business.id }}/customers" class="side-link {{ 'selected' if '/customers' in path else '' }}">{{ icon('users') }}<span>Clients</span></a>
         <a href="/business/{{ business.id }}/rewards" class="side-link {{ 'selected' if '/rewards' in path else '' }}">{{ icon('gift') }}<span>Récompenses</span></a>
-        <div class="sidebar-section-label second-label">GESTION</div><a class="side-link" href="/business/{{ business.id }}/transactions">{{ icon('grid') }}<span>Transactions</span></a>
+        <div class="sidebar-section-label second-label">GESTION</div><a class="side-link {{ 'selected' if '/transactions' in path else '' }}" href="/business/{{ business.id }}/transactions">{{ icon('grid') }}<span>Transactions</span></a>
         <a href="/business/{{ business.id }}/settings" class="side-link {{ 'selected' if '/settings' in path else '' }}">{{ icon('settings') }}<span>Paramètres</span></a>
         {% endif %}
       {% else %}
@@ -67,7 +67,7 @@
   {% block content %}{% endblock %}
 </main>
 {% if user %}<footer class="workspace-footer"><span>© ZIDLY</span><span>{{ 'Plateforme de fidélité' if production else 'Démonstration locale' }}</span></footer></div></div>
-{% else %}<footer class="public-footer">© ZIDLY · {{ 'Plateforme de fidélité' if production else 'Démonstration locale' }}{% if contact_email %} · <a href="mailto:{{ contact_email }}">Nous contacter</a>{% endif %}{% if privacy_url %} ? <a href="{{ privacy_url }}">Confidentialit?</a>{% endif %}</footer>{% endif %}
+{% else %}<footer class="public-footer">© ZIDLY · {{ 'Plateforme de fidélité' if production else 'Démonstration locale' }}{% if contact_email %} · <a href="mailto:{{ contact_email }}">Nous contacter</a>{% endif %}{% if privacy_url %} · <a href="{{ privacy_url }}">Confidentialité</a>{% endif %}</footer>{% endif %}
 <script src="/static/app.js" defer></script>
 </body>
 </html>

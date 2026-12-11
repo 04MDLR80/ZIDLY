@@ -36,3 +36,10 @@ form label{display:block;font-size:12px;font-weight:680;color:#344138;margin-bot
 .directory-search { margin: 1rem 0; }
 .directory-search input { width: min(100%, 25rem); margin: 0; }
 .directory-pages { margin-top: 1rem; }
+.reward-edit { margin-top: 8px; font-size: 12px; }
+.reward-edit summary { cursor: pointer; font-weight: 650; color: var(--brand-strong); }
+.reward-edit form { margin-top: 10px; max-width: 360px; }
+.reward-edit p { margin-top: 8px; }
+.client-sheet-meta { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 6px; }
+.client-sheet-meta span { font-size: 12px; color: var(--muted); }
+.client-sheet-meta strong { color: var(--ink-2); font-weight: 650; }

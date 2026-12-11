@@ -18,6 +18,7 @@ import secrets
 import sqlite3
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from contextlib import asynccontextmanager, contextmanager
@@ -242,9 +243,30 @@ def flash(request, message, level='success'):
 def redirect(path):
     return RedirectResponse(path, status_code=303)
 
-def join_next(value):
-    # Prevent open redirects; only return to a public restaurant invitation.
-    return value if re.fullmatch(r'/join/[a-z0-9-]{1,100}', value or '') else ''
+# Pages internes vers lesquelles la connexion peut renvoyer (jamais une URL externe).
+SAFE_NEXT = re.compile(
+    r'/(?:join/[a-z0-9-]{1,100}|wallet(?:/card/\d{1,12}|/claim)?'
+    r'|business(?:/\d{1,12}(?:/(?:cashier|customers(?:/\d{1,12})?|rewards|settings|transactions|join-qr))?)?'
+    r'|admin(?:/subscriptions)?|account/password)'
+)
+
+
+def safe_next(value):
+    # Prevent open redirects: only a known internal page path, without query string.
+    return value if isinstance(value, str) and SAFE_NEXT.fullmatch(value) else ''
+
+
+def next_for_role(path, role):
+    # Ne renvoie vers la page demandée que si elle correspond au type de compte.
+    if not path:
+        return ''
+    if path.startswith(('/join/', '/wallet')):
+        return path if role == 'customer' else ''
+    if path.startswith('/business'):
+        return path if role == 'merchant' else ''
+    if path.startswith('/admin'):
+        return path if role == 'admin' else ''
+    return path
 
 def base_url(req):
     # On the PC: localhost. For phone QR demo: set ZIDLY_PUBLIC_URL to reachable LAN/HTTPS origin.
@@ -357,6 +379,12 @@ if PRODUCTION:
 
 @app.exception_handler(HTTPException)
 async def handle_http_error(req, exc):
+    # Une page HTML privée ouverte sans session renvoie vers la connexion.
+    # Les images, exports et appels non HTML gardent la réponse 401.
+    if exc.status_code == 401 and 'text/html' in req.headers.get('accept', ''):
+        flash(req, str(exc.detail), 'error')
+        target = safe_next(req.url.path) if req.method == 'GET' else ''
+        return redirect('/login' + (f'?next={target}' if target else ''))
     return templates.TemplateResponse(req, 'error.html', {
         'user':await run_in_threadpool(current_user, req), 'message':str(exc.detail), 'code':exc.status_code,
         'production':PRODUCTION,
@@ -368,7 +396,7 @@ def home(req:Request):
 
 @app.get('/login', response_class=HTMLResponse)
 def login_page(req:Request):
-    return render(req,'login.html',next_path=join_next(req.query_params.get('next','')))
+    return render(req,'login.html',next_path=safe_next(req.query_params.get('next','')))
 
 AUTH_WINDOW_SECONDS = 600
 
@@ -384,13 +412,32 @@ def reserve_login(c, bucket, window, limit):
     return row is not None
 
 
+# Créations par adresse IP et par fenêtre de 10 minutes. La limite express est
+# comptée par commerce, pour rester large sur un Wi-Fi de restaurant partagé.
+SIGNUP_LIMITS = {'express': 40, 'account': 30}
+SIGNUP_LIMIT_MESSAGE = 'Trop d’inscriptions depuis ce réseau. Réessayez dans quelques minutes.'
+
+
+def rate_window():
+    timestamp = int(time.time())
+    return timestamp - timestamp % AUTH_WINDOW_SECONDS
+
+
+def signup_allowed(req, scope, key=''):
+    host = req.client.host if req.client else 'unknown'
+    window = rate_window()
+    with connection() as c:
+        c.execute('DELETE FROM auth_rate_limits WHERE window_start < ?', (window,))
+        return reserve_login(c, login_bucket(f'{scope}:{host}:{key}'), window, SIGNUP_LIMITS[scope])
+
+
 DUMMY_PASSWORD_HASH = 'pbkdf2_sha256$350000$' + '00' * 16 + '$' + '00' * 32
 @app.post('/login')
 def login(req:Request):
     f = req.state.form
     email = str(f.get('email','')).strip().lower()
     password = str(f.get('password',''))
-    next_path=join_next(str(f.get('next','')))
+    next_path=safe_next(str(f.get('next','')))
     host = req.client.host if req.client else 'unknown'
     timestamp = int(time.time())
     window = timestamp - timestamp % AUTH_WINDOW_SECONDS
@@ -416,7 +463,8 @@ def login(req:Request):
     req.session['uid'] = row['id']
     req.session['sv'] = row['session_version']
     req.session['csrf'] = secrets.token_urlsafe(24)
-    return redirect(next_path if row['role']=='customer' and next_path else ('/admin' if row['role']=='admin' else '/business' if row['role']=='merchant' else '/wallet'))
+    home = '/admin' if row['role']=='admin' else '/business' if row['role']=='merchant' else '/wallet'
+    return redirect(next_for_role(next_path, row['role']) or home)
 
 @app.post('/logout')
 def logout(req:Request):
@@ -435,6 +483,9 @@ def register(req:Request):
     password=str(f.get('password',''))
     if len(name)<2 or not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$',email) or not 10 <= len(password) <= 1024:
         flash(req,'Nom, adresse email valide et mot de passe de 10 caractères minimum requis.','error')
+        return redirect('/register')
+    if not signup_allowed(req, 'account'):
+        flash(req, SIGNUP_LIMIT_MESSAGE, 'error')
         return redirect('/register')
     password_hash = hash_password(password)
     with connection() as c:
@@ -467,6 +518,22 @@ def admin(req:Request):
                 'rewards':c.execute("SELECT COUNT(*) FROM ledger WHERE kind='redeem' AND id NOT IN (SELECT ledger_id FROM reversals)").fetchone()[0]}
     return render(req,'admin.html',companies=companies,stats=stats)
 
+def slugify(name):
+    # « Crêperie L'Étoile » -> « creperie-l-etoile » : lien d'inscription lisible.
+    plain = unicodedata.normalize('NFKD', name).encode('ascii', 'ignore').decode('ascii')
+    slug = re.sub(r'[^a-z0-9]+', '-', plain.lower()).strip('-')[:60].strip('-')
+    return slug or 'commerce'
+
+
+def unique_slug(c, name):
+    # Appelée dans la transaction de création : le lien existant d'un commerce ne change jamais.
+    base = slugify(name)
+    slug, n = base, 2
+    while c.execute('SELECT 1 FROM businesses WHERE slug=?', (slug,)).fetchone():
+        slug, n = f'{base}-{n}', n + 1
+    return slug
+
+
 @app.post('/admin/create-business')
 def admin_create_business(req:Request):
     require(req,'admin')
@@ -485,8 +552,7 @@ def admin_create_business(req:Request):
             uid=c.execute('INSERT INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',
                  (owner_name,email,password_hash,'merchant',now())).lastrowid
             bid=c.execute('INSERT INTO businesses(name,slug,created_at) VALUES (?,?,?)',
-                 (name,'temp-'+secrets.token_hex(8),now())).lastrowid
-            c.execute('UPDATE businesses SET slug=? WHERE id=?',(f'entreprise-{bid}',bid))
+                 (name,unique_slug(c,name),now())).lastrowid
             c.execute('INSERT INTO business_members(business_id,user_id,role) VALUES (?,?,?)',(bid,uid,'owner'))
             for reward,cost in [('Boisson offerte',15),('Dessert offert',30),('Menu offert',60)]:
                 c.execute('INSERT INTO rewards(business_id,name,cost) VALUES (?,?,?)',(bid,reward,cost))
@@ -565,14 +631,20 @@ def scan_personal_card(req:Request,bid:int,code:str=''):
     return redirect(f'/business/{bid}/cashier?q={card}')
 
 @app.get('/business/{bid}/cashier', response_class=HTMLResponse)
-def cashier(req:Request,bid:int, q:str=''):
+def cashier(req:Request,bid:int, q:str='', cid:int|None=Query(default=None, gt=0)):
     u,b=business_access(req,bid)
     q=q.strip()[:80]
     with connection() as c:
-        if q:
+        if cid is not None:
+            # Client choisi explicitement (après un crédit, un échange ou un clic) : jamais ambigu.
+            found=[dict(row) for row in c.execute('SELECT * FROM customers WHERE business_id=? AND id=?',(bid,cid))]
+        elif q:
+            # Même recherche que le répertoire : insensible à la casse sur PostgreSQL, % et _ littéraux.
+            pattern='%'+q.lower().replace('!','!!').replace('%','!%').replace('_','!_')+'%'
             found=[dict(row) for row in c.execute('''SELECT * FROM customers WHERE business_id=? AND
-            (name LIKE ? OR phone LIKE ? OR card_code LIKE ? OR CAST(id AS TEXT)=?) ORDER BY id DESC LIMIT 25''',
-            (bid,'%'+q+'%','%'+q+'%','%'+q+'%',q))]
+            (LOWER(name) LIKE ? ESCAPE '!' OR phone LIKE ? ESCAPE '!' OR LOWER(card_code) LIKE ? ESCAPE '!'
+             OR CAST(id AS TEXT)=?) ORDER BY id DESC LIMIT 25''',
+            (bid,pattern,pattern,pattern,q))]
         else:
             found=[dict(row) for row in c.execute('SELECT * FROM customers WHERE business_id=? ORDER BY id DESC LIMIT 8',(bid,))]
         rewards=[dict(row) for row in c.execute('SELECT * FROM rewards WHERE business_id=? AND active=1 ORDER BY cost',(bid,))]
@@ -592,36 +664,35 @@ def add_customer(req:Request,bid:int):
     claim='ZIDLY-'+secrets.token_urlsafe(16)
     try:
         with connection() as c:
-            c.execute('INSERT INTO customers(business_id,name,phone,card_code,claim_hash,created_at) VALUES(?,?,?,?,?,?)',
-                      (bid,name,phone,card,hashlib.sha256(claim.encode()).hexdigest(),now()))
+            cid=c.execute('INSERT INTO customers(business_id,name,phone,card_code,claim_hash,created_at) VALUES(?,?,?,?,?,?)',
+                      (bid,name,phone,card,hashlib.sha256(claim.encode()).hexdigest(),now())).lastrowid
     except INTEGRITY_ERRORS:
         flash(req,'Ce numéro figure déjà parmi les clients de ce commerce.','error')
         return redirect(f'/business/{bid}/cashier')
     flash(req,f'Client créé ! Carte : {card} | Code de liaison à transmettre au client : {claim} (affiché une seule fois).')
-    return redirect(f'/business/{bid}/cashier?q={card}')
+    return redirect(f'/business/{bid}/cashier?cid={cid}')
 
 @app.post('/business/{bid}/earn')
 def earn_points(req:Request,bid:int):
     u,b=business_access(req,bid)
     f=req.state.form
-    cashier_url = f'/business/{bid}/cashier'
+    try: cid=int(f.get('customer_id',0))
+    except ValueError: raise HTTPException(400,'Informations invalides.')
+    # Après l'opération, la caisse reste sur ce client (succès comme erreur).
+    back=f'/business/{bid}/cashier?cid={cid}' if cid>0 else f'/business/{bid}/cashier'
     by_dish = f.get('credit_mode') == 'dishes'
+    centimes = None
     try:
-        cid = int(f.get('customer_id', 0))
-        centimes = None
+        # En mode plats, le montant payé est facultatif.
         if not by_dish or f.get('amount'):
-            amount = Decimal(str(f.get('amount', '')).replace(',', '.'))
-            if not amount.is_finite() or not Decimal('0.01') <= amount <= Decimal('100000'):
-                raise ValueError
-            centimes = int((amount * 100).quantize(Decimal('1')))
-    except (ValueError, InvalidOperation):
-        flash(req, 'Client ou montant invalide.', 'error')
-        return redirect(cashier_url)
-    cashier_url += f'?q={cid}'
-    receipt = f.get('receipt_ref', '').strip()[:60]
+            amount=Decimal(str(f.get('amount','')).replace(',','.'))
+            if not amount.is_finite() or not Decimal('0.01') <= amount <= Decimal('100000'): raise ValueError
+            centimes=int((amount*100).quantize(Decimal('1')))
+    except (ValueError,InvalidOperation):
+        flash(req,'Montant invalide.','error'); return redirect(back)
+    receipt=str(f.get('receipt_ref','')).strip()[:60] or None
     if not receipt:
-        flash(req, 'Référence de ticket obligatoire.', 'error')
-        return redirect(cashier_url)
+        flash(req,'Référence de ticket obligatoire.','error'); return redirect(back)
     with connection() as c:
         try:
             c.execute('BEGIN IMMEDIATE')
@@ -643,13 +714,13 @@ def earn_points(req:Request,bid:int):
                 except (KeyError, ValueError):
                     c.execute('ROLLBACK')
                     flash(req, 'Plat ou quantité invalide. Vérifiez la commande.', 'error')
-                    return redirect(cashier_url)
+                    return redirect(back)
             else:
                 earned = (centimes * b['points_per_10mad']) // 1000
             if not 1 <= earned <= 100000:
                 c.execute('ROLLBACK')
                 flash(req, 'La commande doit rapporter entre 1 et 100 000 points.', 'error')
-                return redirect(cashier_url)
+                return redirect(back)
             c.execute('UPDATE customers SET points=points+?, lifetime_points=lifetime_points+? WHERE id=?',(earned,earned,cid))
             c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,amount_centimes,receipt_ref,created_at)
                VALUES (?,?,?,?,?,?,?,?)''',(bid,cid,u['id'],'earn',earned,centimes,receipt,now()))
@@ -657,9 +728,9 @@ def earn_points(req:Request,bid:int):
         except INTEGRITY_ERRORS:
             c.execute('ROLLBACK')
             flash(req,'Cette référence de ticket a déjà été enregistrée. Aucun point ajouté.','error')
-            return redirect(f'/business/{bid}/cashier')
+            return redirect(back)
     flash(req,f'Commande validée : +{earned} points crédités.')
-    return redirect(f'/business/{bid}/cashier?q={cid}')
+    return redirect(back)
 
 @app.post('/business/{bid}/redeem')
 def redeem_points(req:Request,bid:int):
@@ -667,6 +738,7 @@ def redeem_points(req:Request,bid:int):
     f=req.state.form
     try: cid=int(f.get('customer_id','0')); rid=int(f.get('reward_id','0'))
     except ValueError: raise HTTPException(400,'Informations invalides.')
+    back=f'/business/{bid}/cashier?cid={cid}' if cid>0 else f'/business/{bid}/cashier'
     with connection() as c:
         c.execute('BEGIN IMMEDIATE')
         reward=c.execute('SELECT * FROM rewards WHERE id=? AND business_id=? AND active=1',(rid,bid)).fetchone()
@@ -677,12 +749,12 @@ def redeem_points(req:Request,bid:int):
         if cur.rowcount!=1:
             c.execute('ROLLBACK')
             flash(req,'Points insuffisants ou client introuvable.','error')
-            return redirect(f'/business/{bid}/cashier')
+            return redirect(back)
         c.execute('INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,reward_id,created_at) VALUES (?,?,?,?,?,?,?)',
                   (bid,cid,u['id'],'redeem',-reward['cost'],rid,now()))
         c.execute('COMMIT')
     flash(req,f'Récompense « {reward["name"]} » utilisée : -{reward["cost"]} points.')
-    return redirect(f'/business/{bid}/cashier?q={cid}')
+    return redirect(back)
 
 @app.get('/business/{bid}/customers', response_class=HTMLResponse)
 def customers(req: Request, bid: int, q: str = '', before: int | None = Query(default=None, gt=0)):
@@ -701,6 +773,27 @@ def customers(req: Request, bid: int, q: str = '', before: int | None = Query(de
             ORDER BY id DESC LIMIT 51''', tuple(params)).fetchall()
     return render(req, 'customers.html', business=business, customers=rows[:50], query=query,
                   before=before, next_before=rows[49]['id'] if len(rows) > 50 else None)
+
+
+@app.get('/business/{bid}/customers/{cid:int}', response_class=HTMLResponse)
+def customer_detail(req: Request, bid: int, cid: int):
+    # Fiche client en lecture seule, réservée au propriétaire du commerce.
+    _, business = business_access(req, bid, owner=True)
+    with connection() as c:
+        client = c.execute('''SELECT id,name,phone,card_code,points,lifetime_points,created_at,
+            linked_user_id IS NOT NULL AS linked FROM customers WHERE id=? AND business_id=?''', (cid, bid)).fetchone()
+        if not client:
+            raise HTTPException(404, 'Client introuvable dans ce commerce.')
+        summary = c.execute('''SELECT COUNT(*) AS visits, COALESCE(SUM(amount_centimes),0) AS spent,
+            MAX(created_at) AS last_visit FROM ledger WHERE business_id=? AND customer_id=? AND kind='earn'
+            AND id NOT IN (SELECT ledger_id FROM reversals)''', (bid, cid)).fetchone()
+        history = [dict(r) for r in c.execute('''SELECT l.id,l.kind,l.points_delta,l.amount_centimes,l.receipt_ref,
+            l.created_at,u.name AS actor_name,rw.name AS reward_name,r.reason
+            FROM ledger l JOIN users u ON u.id=l.actor_user_id LEFT JOIN rewards rw ON rw.id=l.reward_id
+            LEFT JOIN reversals r ON r.ledger_id=l.id
+            WHERE l.business_id=? AND l.customer_id=? ORDER BY l.id DESC LIMIT 200''', (bid, cid))]
+    return render(req, 'customer_detail.html', business=business, client=dict(client),
+                  summary=dict(summary), history=history, page_title='Fiche client')
 
 
 @app.get('/business/{bid}/rewards', response_class=HTMLResponse)
@@ -723,6 +816,23 @@ def rewards_create(req:Request,bid:int):
     with connection() as c:
         c.execute('INSERT INTO rewards(business_id,name,cost) VALUES (?,?,?)',(bid,name,cost))
     flash(req,'Récompense ajoutée.')
+    return redirect(f'/business/{bid}/rewards')
+
+@app.post('/business/{bid}/rewards/{rid}')
+def rewards_update(req:Request,bid:int,rid:int):
+    # L'historique garde les points réellement débités ; seul le catalogue change.
+    u,b=business_access(req,bid,owner=True)
+    f=req.state.form
+    name=str(f.get('name','')).strip()[:90]
+    try: cost=int(f.get('cost','0'))
+    except ValueError: cost=0
+    if len(name)<2 or not (1<=cost<=100000):
+        flash(req,'Renseignez un intitulé et un coût de points valide (1 à 100 000).','error')
+        return redirect(f'/business/{bid}/rewards')
+    with connection() as c:
+        cur=c.execute('UPDATE rewards SET name=?,cost=? WHERE id=? AND business_id=?',(name,cost,rid,bid))
+    if cur.rowcount!=1: raise HTTPException(404,'Récompense introuvable.')
+    flash(req,'Récompense modifiée.')
     return redirect(f'/business/{bid}/rewards')
 
 @app.post('/business/{bid}/rewards/{rid}/toggle')
@@ -934,6 +1044,9 @@ def join_express(req:Request,slug:str):
     if len(name)<2:
         flash(req,'Indiquez au minimum votre prénom pour créer une carte.','error')
         return redirect(f'/join/{slug}')
+    if not signup_allowed(req, 'express', str(business['id'])):
+        flash(req, SIGNUP_LIMIT_MESSAGE, 'error')
+        return redirect(f'/join/{slug}')
     card='ZDL-'+secrets.token_hex(12).upper()
     claim='ZIDLY-'+secrets.token_urlsafe(20)
     with connection() as c:
@@ -958,6 +1071,9 @@ def join_register(req:Request,slug:str):
         pw=str(f.get('password',''))
         if len(name)<2 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or not 10 <= len(pw) <= 1024:
             flash(req,'Indiquez un nom, un email valide et un mot de passe de 10 caractères minimum.','error')
+            return redirect(f'/join/{slug}')
+        if not signup_allowed(req, 'account'):
+            flash(req, SIGNUP_LIMIT_MESSAGE, 'error')
             return redirect(f'/join/{slug}')
         password_hash = hash_password(pw)
         try:
@@ -1021,9 +1137,28 @@ def apple_pass(req:Request,cid:int):
         'Content-Disposition':f'attachment; filename="zidly-{cid}.pkpass"',
         'Cache-Control':'private, no-store'})
 
-def build_apple_pass(card):
-    from PIL import Image,ImageDraw,ImageFont
-    content={
+DEFAULT_BRAND_COLOR = '#16a34a'
+
+
+def brand_palette(color):
+    # Couleurs de la carte Wallet selon le commerce, texte lisible sur fond clair ou foncé.
+    color = color if isinstance(color, str) and re.fullmatch(r'#[0-9a-fA-F]{6}', color) else DEFAULT_BRAND_COLOR
+    rgb = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+    light = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] > 160
+    return {
+        'hex': color.upper(), 'rgb': rgb,
+        'fg': (17, 23, 20) if light else (255, 255, 255),
+        'label': (55, 65, 60) if light else (229, 255, 235),
+    }
+
+
+def css_rgb(values):
+    return 'rgb({},{},{})'.format(*values)
+
+
+def apple_pass_content(card):
+    palette = brand_palette(card.get('brand_color'))
+    return {
       'formatVersion':1,
       'passTypeIdentifier':os.environ['ZIDLY_APPLE_PASS_TYPE_ID'],
       'serialNumber':f'zidly-{card["id"]}',
@@ -1031,9 +1166,9 @@ def build_apple_pass(card):
       'organizationName':'ZIDLY',
       'description':f'Fidélité {card["business_name"]}',
       'logoText':card['business_name'],
-      'foregroundColor':'rgb(255,255,255)',
-      'labelColor':'rgb(229,255,235)',
-      'backgroundColor':'rgb(22,163,74)',
+      'foregroundColor':css_rgb(palette['fg']),
+      'labelColor':css_rgb(palette['label']),
+      'backgroundColor':css_rgb(palette['rgb']),
       'generic':{
         'primaryFields':[{'key':'points','label':'POINTS','value':card['points']}],
         'secondaryFields':[{'key':'member','label':'CLIENT','value':card['name']}],
@@ -1042,13 +1177,19 @@ def build_apple_pass(card):
       'barcode':{'format':'PKBarcodeFormatQR','message':card['card_code'],'messageEncoding':'iso-8859-1'},
       'barcodes':[{'format':'PKBarcodeFormatQR','message':card['card_code'],'messageEncoding':'iso-8859-1'}]
     }
+
+
+def build_apple_pass(card):
+    from PIL import Image,ImageDraw,ImageFont
+    content=apple_pass_content(card)
+    palette=brand_palette(card.get('brand_color'))
     with tempfile.TemporaryDirectory() as tmp:
         folder=Path(tmp)
         (folder/'pass.json').write_text(json.dumps(content,ensure_ascii=False),encoding='utf-8')
         for name,size in [('icon.png',(29,29)),('icon@2x.png',(58,58)),('logo.png',(160,50)),('logo@2x.png',(320,100))]:
-            image=Image.new('RGBA',size,(22,163,74,255))
+            image=Image.new('RGBA',size,palette['rgb']+(255,))
             d=ImageDraw.Draw(image)
-            d.text((int(size[0]*0.12),int(size[1]*0.10)),'Z',fill='white',font=ImageFont.load_default())
+            d.text((int(size[0]*0.12),int(size[1]*0.10)),'Z',fill=palette['fg'],font=ImageFont.load_default())
             image.save(folder/name)
         contents=[x for x in folder.iterdir() if x.is_file()]
         manifest={x.name:hashlib.sha1(x.read_bytes()).hexdigest() for x in contents}
@@ -1081,7 +1222,7 @@ def google_pass(req:Request,cid:int):
           'id':class_id,'issuerName':'ZIDLY','reviewStatus':'UNDER_REVIEW',
           'programName':card['business_name'],
           'programLogo':{'sourceUri':{'uri':logo}},
-          'hexBackgroundColor':'#16A34A',
+          'hexBackgroundColor':brand_palette(card.get('brand_color'))['hex'],
           'accountIdLabel':'Carte ZIDLY'
         }
         obj={'id':object_id,'classId':class_id,'state':'ACTIVE',

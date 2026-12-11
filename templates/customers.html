@@ -23,7 +23,7 @@
       <thead><tr><th>Client</th><th>Téléphone</th><th>Numéro de carte</th><th>Solde</th><th>Points cumulés</th></tr></thead>
       <tbody>
       {% for client in customers %}
-        <tr><td><strong>{{ client.name }}</strong></td><td>{{ client.phone or '—' }}</td><td class="mono small">{{ client.card_code }}</td><td><strong>{{ client.points }}</strong> pts</td><td>{{ client.lifetime_points }}</td></tr>
+        <tr><td><a href="/business/{{ business.id }}/customers/{{ client.id }}"><strong>{{ client.name }}</strong></a></td><td>{{ client.phone or '—' }}</td><td class="mono small">{{ client.card_code }}</td><td><strong>{{ client.points }}</strong> pts</td><td>{{ client.lifetime_points }}</td></tr>
       {% else %}
         <tr><td colspan="5">{{ 'Aucun résultat pour cette recherche.' if query else 'Aucun client sur cette page.' }}</td></tr>
       {% endfor %}

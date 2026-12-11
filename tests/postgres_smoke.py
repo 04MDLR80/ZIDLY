@@ -102,7 +102,7 @@ def main():
                 owner.close()
                 second.close()
                 guest.close()
-            print('PostgreSQL OK : d?marrage production, inscription QR, isolation, concurrence et export.')
+            print('PostgreSQL OK : démarrage production, inscription QR, isolation, concurrence et export.')
         finally:
             db.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(schema)))
 
