@@ -1,0 +1,19 @@
+{% extends 'base.html' %}{% block title %}Invitation{% endblock %}{% block content %}
+<section class="card" style="max-width:550px">
+{% if invitation %}
+  <div class="eyebrow">{{ invitation.business_name|upper }} / ÉQUIPE</div>
+  <h1>Bienvenue, {{ invitation.name }}</h1>
+  <p class="muted">Vous êtes invité à rejoindre l’équipe de caisse de <strong>{{ invitation.business_name }}</strong>. Choisissez votre mot de passe : personne d’autre ne le connaîtra.</p>
+  <form method="post" action="/invitation/{{ token }}"><input type="hidden" name="csrf" value="{{ csrf }}">
+    <label>Mot de passe<input type="password" name="password" autocomplete="new-password" minlength="{{ password_min }}" maxlength="256" required></label>
+    <label>Confirmation<input type="password" name="confirm" autocomplete="new-password" required></label>
+    <p class="muted small">{{ password_min }} caractères minimum. Une phrase de plusieurs mots est plus facile à retenir et plus sûre.</p>
+    <button class="btn btn-primary btn-full">Activer mon accès</button>
+  </form>
+{% else %}
+  <h1>Invitation indisponible</h1>
+  <p class="muted">Ce lien a expiré, a déjà été utilisé ou a été remplacé par un lien plus récent. Demandez un nouveau lien au responsable du commerce.</p>
+  <a class="btn btn-outline" href="/login">Se connecter</a>
+{% endif %}
+</section>
+{% endblock %}

@@ -27,6 +27,8 @@ from contextlib import asynccontextmanager, contextmanager
 from decimal import Decimal, InvalidOperation
 
 import qrcode
+from argon2 import PasswordHasher, Type as Argon2Type
+from argon2.exceptions import Argon2Error
 from starlette.concurrency import run_in_threadpool
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 import uvicorn
@@ -179,6 +181,8 @@ AUDIT_ACTIONS = {
     'business.settings_changed': 'Paramètres modifiés', 'business.branding_changed': 'Identité visuelle modifiée',
     'subscription.changed': 'Abonnement modifié', 'subscription.payment': 'Paiement enregistré',
     'staff.created': 'Caissier ajouté', 'staff.access_changed': 'Accès caissier modifié',
+    'staff.invited': 'Lien d’invitation créé', 'staff.invitation_accepted': 'Invitation acceptée',
+    'auth.sessions_revoked': 'Déconnexion de tous les appareils',
     'customer.created': 'Carte client créée', 'customer.joined': 'Inscription en ligne', 'customer.claimed': 'Carte reliée à un compte',
     'points.earned': 'Points crédités', 'points.sale': 'Vente par produits', 'points.redeemed': 'Récompense échangée',
     'points.reversed': 'Opération annulée',
@@ -294,13 +298,34 @@ def startup():
 def now():
     return datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
 
+# Argon2id, paramètres minimaux recommandés par l'OWASP (19 Mio, 2 passes, 1 fil) :
+# résistant aux cartes graphiques, supportable par une petite instance d'hébergement.
+PASSWORD_HASHER = PasswordHasher(time_cost=2, memory_cost=19_456, parallelism=1, type=Argon2Type.ID)
+PASSWORD_MIN, PASSWORD_MAX = 12, 256
+PASSWORD_RULE = f'Mot de passe : {PASSWORD_MIN} caractères minimum.'
+
+
+def password_problem(password, confirm=None):
+    """Règle unique pour tout nouveau mot de passe. Renvoie le message d'erreur, ou None."""
+    if not isinstance(password, str) or not PASSWORD_MIN <= len(password) <= PASSWORD_MAX:
+        return PASSWORD_RULE
+    if confirm is not None and password != confirm:
+        return 'Les deux mots de passe saisis sont différents.'
+    return None
+
+
 def hash_password(password):
-    salt = secrets.token_bytes(16)
-    iterations = 350_000
-    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt, iterations)
-    return f'pbkdf2_sha256${iterations}${salt.hex()}${digest.hex()}'
+    return PASSWORD_HASHER.hash(password)
 
 def verify_password(password, stored):
+    if not isinstance(stored, str):
+        return False
+    if stored.startswith('$argon2'):
+        try:
+            return PASSWORD_HASHER.verify(stored, password)
+        except (Argon2Error, ValueError):
+            return False
+    # Ancien format PBKDF2 : encore accepté, remplacé par Argon2id à la connexion suivante.
     try:
         algo, count, salt, value = stored.split('$')
         if algo != 'pbkdf2_sha256': return False
@@ -308,6 +333,12 @@ def verify_password(password, stored):
         return hmac.compare_digest(expected, bytes.fromhex(value))
     except (ValueError, TypeError):
         return False
+
+def password_needs_rehash(stored):
+    try:
+        return not stored.startswith('$argon2id$') or PASSWORD_HASHER.check_needs_rehash(stored)
+    except (Argon2Error, ValueError):
+        return True
 
 def flash(request, message, level='success'):
     request.session['flash'] = {'text':message, 'level':level}
@@ -360,14 +391,56 @@ def base_public_https():
     return os.getenv('ZIDLY_PUBLIC_URL','').strip().startswith('https://')
 
 
+# ---- Sessions côté serveur ----
+# Le cookie signé ne contient qu'un jeton aléatoire ; la base garde son empreinte et décide.
+# Déconnexion, changement de mot de passe ou « déconnecter tous mes appareils » : effet immédiat.
+SESSION_IDLE_SECONDS = 7 * 86400       # inactivité maximale (même durée que l'ancien cookie)
+SESSION_LIFETIME_SECONDS = 30 * 86400  # durée maximale, même en usage quotidien
+SESSION_TOUCH_SECONDS = 300            # « dernière activité » écrite au plus toutes les 5 minutes
+
+
+def token_digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def start_session(req, c, user_id):
+    """Ouvre une session pour user_id (connexion, inscription, invitation acceptée)."""
+    token, stamp = secrets.token_urlsafe(32), int(time.time())
+    c.execute('DELETE FROM user_sessions WHERE user_id=? AND (expires_at<? OR last_seen<? OR revoked_at IS NOT NULL)',
+              (user_id, stamp, stamp - SESSION_IDLE_SECONDS))
+    c.execute('INSERT INTO user_sessions(token_hash,user_id,created_at,last_seen,expires_at) VALUES(?,?,?,?,?)',
+              (token_digest(token), user_id, stamp, stamp, stamp + SESSION_LIFETIME_SECONDS))
+    req.session.clear()
+    req.session['sid'] = token
+    req.session['csrf'] = secrets.token_urlsafe(24)
+    if hasattr(req.state, 'current_user'):
+        del req.state.current_user
+
+
+def revoke_sessions(c, user_id, except_token=None):
+    """Ferme toutes les sessions d'un compte (sauf, éventuellement, la session en cours)."""
+    keep = token_digest(except_token) if except_token else ''
+    return c.execute('UPDATE user_sessions SET revoked_at=? WHERE user_id=? AND revoked_at IS NULL AND token_hash<>?',
+                     (int(time.time()), user_id, keep)).rowcount
+
+
 def current_user(req):
     if hasattr(req.state, 'current_user'):
         return req.state.current_user
-    uid = req.session.get('uid')
-    if not uid: return None
+    token = req.session.get('sid')
+    req.state.current_user = None
+    if not isinstance(token, str) or not token:
+        return None
+    stamp = int(time.time())
     with connection() as c:
-        row = c.execute('SELECT id,name,email,role,session_version FROM users WHERE id=?', (uid,)).fetchone()
-    req.state.current_user = dict(row) if row and row['session_version'] == req.session.get('sv', 0) else None
+        row = c.execute('''SELECT u.id,u.name,u.email,u.role,u.session_version,s.id AS session_id,s.last_seen
+            FROM user_sessions s JOIN users u ON u.id=s.user_id
+            WHERE s.token_hash=? AND s.revoked_at IS NULL AND s.expires_at>? AND s.last_seen>?''',
+                        (token_digest(token), stamp, stamp - SESSION_IDLE_SECONDS)).fetchone()
+        if row and stamp - row['last_seen'] >= SESSION_TOUCH_SECONDS:
+            c.execute('UPDATE user_sessions SET last_seen=? WHERE id=?', (stamp, row['session_id']))
+    if row:
+        req.state.current_user = {k: row[k] for k in ('id', 'name', 'email', 'role', 'session_version')}
     return req.state.current_user
 
 def require(req, role=None):
@@ -588,7 +661,8 @@ def too_many_attempts(window):
                         headers={'Retry-After': str(max(1, window + AUTH_WINDOW_SECONDS - int(time.time())))})
 
 
-DUMMY_PASSWORD_HASH = 'pbkdf2_sha256$350000$' + '00' * 16 + '$' + '00' * 32
+# Adresse inconnue : même calcul Argon2id qu'un vrai compte, pour ne pas révéler l'existence du compte.
+DUMMY_PASSWORD_HASH = hash_password(secrets.token_urlsafe(24))
 @app.post('/login')
 def login(req:Request):
     f = req.state.form
@@ -619,27 +693,31 @@ def login(req:Request):
                 audit(c, req, 'auth.login_failed', target_id=row['id'])
         flash(req,'Identifiants incorrects.','error')
         return redirect('/login')
-    with connection() as c:
+    upgraded = hash_password(password) if password_needs_rehash(row['password_hash']) else None
+    with connection() as c, atomic(c):
         c.execute('DELETE FROM auth_rate_limits WHERE bucket IN (?,?) AND window_start=?',
                   (ip_account_bucket, account_bucket, window))
+        if upgraded:
+            # Ancien hachage PBKDF2 remplacé par Argon2id, sans action de l'utilisateur.
+            c.execute('UPDATE users SET password_hash=? WHERE id=? AND password_hash=?',
+                      (upgraded, row['id'], row['password_hash']))
+        start_session(req, c, row['id'])
         audit(c, req, 'auth.login', actor=row['id'], role=row['role'])
     # forwarded_hops : nombre d'adresses reçues (jamais les adresses). Pour un visiteur
     # ordinaire, il doit être égal à ZIDLY_PROXY_HOPS ; sinon, ajuster ce réglage.
-    log_event('auth.login', user_id=row['id'], role=row['role'], forwarded_hops=len(forwarded_hops(req)))
-    req.session.clear()
-    req.session['uid'] = row['id']
-    req.session['sv'] = row['session_version']
-    req.session['csrf'] = secrets.token_urlsafe(24)
+    log_event('auth.login', user_id=row['id'], role=row['role'], forwarded_hops=len(forwarded_hops(req)),
+              password_upgraded=bool(upgraded))
     home = '/admin' if row['role']=='admin' else '/business' if row['role']=='merchant' else '/wallet'
     return redirect(next_for_role(next_path, row['role']) or home)
 
 @app.post('/logout')
 def logout(req:Request):
-    uid = req.session.get('uid')
-    if uid:
-        with connection() as c:
-            if c.execute('SELECT 1 FROM users WHERE id=?', (uid,)).fetchone():
-                audit(c, req, 'auth.logout', actor=uid)
+    user = current_user(req)
+    if user:
+        with connection() as c, atomic(c):
+            c.execute('UPDATE user_sessions SET revoked_at=? WHERE token_hash=? AND revoked_at IS NULL',
+                      (int(time.time()), token_digest(req.session['sid'])))
+            audit(c, req, 'auth.logout', actor=user['id'])
     req.session.clear()
     return redirect('/')
 
@@ -653,8 +731,8 @@ def register(req:Request):
     name=str(f.get('name','')).strip()[:80]
     email=str(f.get('email','')).strip().lower()[:190]
     password=str(f.get('password',''))
-    if len(name)<2 or not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$',email) or not 10 <= len(password) <= 1024:
-        flash(req,'Nom, adresse email valide et mot de passe de 10 caractères minimum requis.','error')
+    if len(name)<2 or not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$',email) or password_problem(password):
+        flash(req,f'Nom, adresse email valide et mot de passe de {PASSWORD_MIN} caractères minimum requis.','error')
         return redirect('/register')
     if not signup_allowed(req, 'account'):
         flash(req, SIGNUP_LIMIT_MESSAGE, 'error')
@@ -666,14 +744,12 @@ def register(req:Request):
             cur=c.execute('INSERT INTO users(name,email,password_hash,role,created_at) VALUES (?,?,?,?,?)',
                       (name,email,password_hash,'customer',now()))
             audit(c, req, 'account.registered', actor=cur.lastrowid, target_id=cur.lastrowid)
+            start_session(req, c, cur.lastrowid)
             c.execute('COMMIT')
         except INTEGRITY_ERRORS:
             c.execute('ROLLBACK')
             flash(req,'Cette adresse est déjà utilisée.','error')
             return redirect('/register')
-    req.session.clear()
-    req.session['uid']=cur.lastrowid
-    req.session['csrf']=secrets.token_urlsafe(24)
     return redirect('/wallet')
 
 @app.get('/admin', response_class=HTMLResponse)
@@ -733,8 +809,8 @@ def admin_create_business(req:Request):
     owner_name=str(f.get('owner_name','')).strip()[:80]
     email=str(f.get('owner_email','')).strip().lower()[:190]
     pw=str(f.get('password',''))
-    if len(name)<2 or len(owner_name)<2 or not 10 <= len(pw) <= 1024 or not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$',email):
-        flash(req,'Renseignez les champs correctement (mot de passe : 10 caractères min).','error')
+    if len(name)<2 or len(owner_name)<2 or password_problem(pw) or not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$',email):
+        flash(req,f'Renseignez les champs correctement (mot de passe : {PASSWORD_MIN} caractères min).','error')
         return redirect('/admin')
     password_hash = hash_password(pw)
     try:
@@ -1076,9 +1152,14 @@ def rewards_toggle(req:Request,bid:int,rid:int):
 def settings(req:Request,bid:int):
     u,b=business_access(req,bid,owner=True)
     with connection() as c:
-        members=[dict(x) for x in c.execute('''SELECT u.id,u.name,u.email,bm.role,bm.enabled FROM business_members bm JOIN users u ON u.id=bm.user_id WHERE bm.business_id=?''',(bid,))]
+        members=[dict(x) for x in c.execute('''SELECT u.id,u.name,u.email,bm.role,bm.enabled,u.password_hash=? AS pending
+            FROM business_members bm JOIN users u ON u.id=bm.user_id WHERE bm.business_id=?''',(INVITED_PASSWORD,bid))]
         product_count = c.execute('SELECT COUNT(*) FROM dishes WHERE business_id=? AND active=1', (bid,)).fetchone()[0]
-    return render(req,'settings.html',business=b,members=members,product_count=product_count)
+    # Lien d'invitation affiché une seule fois, au propriétaire qui vient de le créer.
+    invitation = req.session.pop('invitation', None)
+    if not isinstance(invitation, dict) or invitation.get('bid') != bid:
+        invitation = None
+    return render(req,'settings.html',business=b,members=members,product_count=product_count,invitation=invitation)
 
 
 @app.get('/business/{bid}/audit', response_class=HTMLResponse)
@@ -1209,24 +1290,104 @@ def add_cashier(req:Request,bid:int):
     f=req.state.form
     name=str(f.get('name','')).strip()[:80]
     email=str(f.get('email','')).strip().lower()[:190]
-    pw=str(f.get('password',''))
-    if len(name)<2 or not 10 <= len(pw) <= 1024 or not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$',email):
-        flash(req,'Renseignez un nom, un email et un mot de passe de 10 caractères minimum.','error')
+    if len(name)<2 or not re.match(r'^[^\s@]+@[^\s@]+\.[^\s@]+$',email):
+        flash(req,'Renseignez le nom et l’email du caissier.','error')
         return redirect(f'/business/{bid}/settings')
-    password_hash = hash_password(pw)
     try:
         with connection() as c:
             c.execute('BEGIN IMMEDIATE')
+            # Aucun mot de passe tant que le caissier n'a pas ouvert son invitation.
             uid=c.execute('INSERT INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',
-                  (name,email,password_hash,'merchant',now())).lastrowid
+                  (name,email,INVITED_PASSWORD,'merchant',now())).lastrowid
             c.execute('INSERT INTO business_members(business_id,user_id,role) VALUES(?,?,?)',(bid,uid,'cashier'))
             audit(c, req, 'staff.created', actor=u['id'], business_id=bid, target_id=uid, name=name)
+            url=create_invitation(req, c, uid, bid, u['id'])
             c.execute('COMMIT')
     except INTEGRITY_ERRORS:
         flash(req,'Email déjà attribué à un autre compte.','error')
         return redirect(f'/business/{bid}/settings')
-    flash(req,'Compte caissier créé.')
-    return redirect(f'/business/{bid}/settings')
+    req.session['invitation']={'bid':bid,'name':name,'url':url}
+    return redirect(f'/business/{bid}/settings#invitation')
+
+
+# ---- Invitations : le caissier choisit lui-même son mot de passe ----
+INVITATION_SECONDS = 72 * 3600
+INVITED_PASSWORD = '!invitation'  # n'est pas un hachage : aucune connexion possible avant l'invitation
+INVITATION_TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
+
+
+def create_invitation(req, c, user_id, business_id, created_by):
+    """Nouveau lien à usage unique (72 h). Les liens précédents de ce compte cessent de fonctionner."""
+    token, stamp = secrets.token_urlsafe(32), int(time.time())
+    c.execute('UPDATE invitations SET used_at=? WHERE user_id=? AND used_at IS NULL', (stamp, user_id))
+    c.execute('INSERT INTO invitations(token_hash,user_id,business_id,created_by,created_at,expires_at) VALUES(?,?,?,?,?,?)',
+              (token_digest(token), user_id, business_id, created_by, stamp, stamp + INVITATION_SECONDS))
+    audit(c, req, 'staff.invited', actor=created_by, business_id=business_id, target_id=user_id)
+    return base_url(req) + '/invitation/' + token
+
+
+def open_invitation(c, token):
+    if not INVITATION_TOKEN.fullmatch(token):
+        return None
+    row = c.execute('''SELECT i.id,i.user_id,i.business_id,u.name,b.name AS business_name FROM invitations i
+        JOIN users u ON u.id=i.user_id JOIN businesses b ON b.id=i.business_id
+        WHERE i.token_hash=? AND i.used_at IS NULL AND i.expires_at>?''', (token_digest(token), int(time.time()))).fetchone()
+    return dict(row) if row else None
+
+
+@app.post('/business/{bid}/staff/{uid}/invite')
+def reinvite_cashier(req: Request, bid: int, uid: int):
+    # Nouveau lien : invitation expirée, ou mot de passe oublié par le caissier.
+    u, _ = business_access(req, bid, owner=True)
+    with connection() as c, atomic(c):
+        member = c.execute("SELECT u.name FROM business_members bm JOIN users u ON u.id=bm.user_id "
+                           "WHERE bm.business_id=? AND bm.user_id=? AND bm.role='cashier'", (bid, uid)).fetchone()
+        if not member:
+            raise HTTPException(404, 'Caissier introuvable.')
+        url = create_invitation(req, c, uid, bid, u['id'])
+    req.session['invitation'] = {'bid': bid, 'name': member['name'], 'url': url}
+    return redirect(f'/business/{bid}/settings#invitation')
+
+
+@app.get('/invitation/{token}', response_class=HTMLResponse)
+def invitation_page(req: Request, token: str):
+    with connection() as c:
+        invitation = open_invitation(c, token)
+    return render(req, 'invitation.html', invitation=invitation, token=token, password_min=PASSWORD_MIN,
+                  page_title='Invitation')
+
+
+@app.post('/invitation/{token}')
+def invitation_accept(req: Request, token: str):
+    f = req.state.form
+    password = str(f.get('password', ''))
+    problem = password_problem(password, str(f.get('confirm', '')))
+    if problem:
+        flash(req, problem, 'error')
+        return redirect(f'/invitation/{token}' if INVITATION_TOKEN.fullmatch(token) else '/login')
+    password_hash = hash_password(password)
+    with connection() as c:
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            invitation = open_invitation(c, token)
+            if not invitation:
+                c.execute('ROLLBACK')
+                flash(req, 'Invitation expirée ou déjà utilisée. Demandez un nouveau lien au responsable.', 'error')
+                return redirect('/login')
+            c.execute('UPDATE invitations SET used_at=? WHERE id=?', (int(time.time()), invitation['id']))
+            c.execute('UPDATE users SET password_hash=?,session_version=session_version+1 WHERE id=?',
+                      (password_hash, invitation['user_id']))
+            revoke_sessions(c, invitation['user_id'])
+            start_session(req, c, invitation['user_id'])
+            audit(c, req, 'staff.invitation_accepted', actor=invitation['user_id'],
+                  business_id=invitation['business_id'], target_id=invitation['user_id'])
+            c.execute('COMMIT')
+        except BaseException:
+            try: c.execute('ROLLBACK')
+            except Exception: pass
+            raise
+    flash(req, 'Mot de passe enregistré. Bienvenue dans l’équipe !')
+    return redirect(f'/business/{invitation["business_id"]}/scanner')
 
 @app.get('/wallet', response_class=HTMLResponse)
 def wallet(req:Request):
@@ -1391,8 +1552,8 @@ def join_register(req:Request,slug:str):
         name=str(f.get('name','')).strip()[:80]
         email=str(f.get('email','')).strip().lower()[:190]
         pw=str(f.get('password',''))
-        if len(name)<2 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or not 10 <= len(pw) <= 1024:
-            flash(req,'Indiquez un nom, un email valide et un mot de passe de 10 caractères minimum.','error')
+        if len(name)<2 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+',email) or password_problem(pw):
+            flash(req,f'Indiquez un nom, un email valide et un mot de passe de {PASSWORD_MIN} caractères minimum.','error')
             return redirect(f'/join/{slug}')
         if not signup_allowed(req, 'account'):
             flash(req, SIGNUP_LIMIT_MESSAGE, 'error')
@@ -1406,13 +1567,11 @@ def join_register(req:Request,slug:str):
                 cid=c.execute('''INSERT INTO customers(business_id,name,linked_user_id,card_code,created_at)
                     VALUES(?,?,?,?,?)''',(business['id'],name,uid,'ZDL-'+secrets.token_hex(8).upper(),now())).lastrowid
                 audit(c, req, 'customer.joined', actor=uid, business_id=business['id'], target_id=cid)
+                start_session(req, c, uid)
                 c.execute('COMMIT')
         except INTEGRITY_ERRORS:
             flash(req,'Ce compte existe déjà. Connectez-vous pour créer votre carte.','error')
             return redirect(f'/join/{slug}')
-        req.session.clear()
-        req.session['uid']=uid
-        req.session['csrf']=secrets.token_urlsafe(24)
     else:
         with connection() as c:
             c.execute('BEGIN IMMEDIATE')
@@ -1644,12 +1803,14 @@ if __name__=='__main__':
         print('Administrateur créé.')
     elif '--reset-password' in sys.argv:
         email=input('Email du compte : ').strip().lower()
-        pw=getpass.getpass('Nouveau mot de passe (12 caractères minimum) : ')
-        if not 12 <= len(pw) <= 1024 or pw!=getpass.getpass('Confirmer : '): raise SystemExit('Mot de passe invalide.')
+        pw=getpass.getpass(f'Nouveau mot de passe ({PASSWORD_MIN} caractères minimum) : ')
+        problem=password_problem(pw, getpass.getpass('Confirmer : '))
+        if problem: raise SystemExit(problem)
         with connection() as c, atomic(c):
             cur=c.execute('UPDATE users SET password_hash=?,session_version=session_version+1 WHERE email=?',(hash_password(pw),email))
             if cur.rowcount!=1: raise SystemExit('Compte introuvable.')
             target=c.execute('SELECT id FROM users WHERE email=?',(email,)).fetchone()[0]
+            revoke_sessions(c, target)
             audit(c, None, 'auth.password_reset', target_id=target)
         print('Mot de passe réinitialisé. Sessions invalidées.')
     elif '--seed-demo' in sys.argv:

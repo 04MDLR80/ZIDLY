@@ -157,3 +157,4 @@ textarea:focus { border-color: #15803D; box-shadow: 0 0 0 3px rgba(21,128,61,.28
   .history-filters { grid-template-columns: 1fr; }
   .history-filter-actions .btn { flex: 1; }
 }
+.invitation-link{display:block;width:100%;margin-top:10px;font-family:ui-monospace,Consolas,monospace;font-size:13px}

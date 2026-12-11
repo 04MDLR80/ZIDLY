@@ -276,12 +276,39 @@ BEGIN RAISE EXCEPTION '{AUDIT_MESSAGE}'; END $$''')
               f"BEGIN SELECT RAISE(ABORT, '{AUDIT_MESSAGE}'); END")
 
 
+# ---- 5 · Sessions côté serveur (révocables) et invitations des caissiers ----
+
+def sessions_and_invitations(s):
+    # Seule l'empreinte SHA-256 du jeton est stockée : une fuite de la base ne donne accès à aucune session.
+    # Horodatages en secondes Unix (BIGINT : au-delà de 2038).
+    s.run('''CREATE TABLE IF NOT EXISTS user_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        created_at BIGINT NOT NULL,
+        last_seen BIGINT NOT NULL,
+        expires_at BIGINT NOT NULL,
+        revoked_at BIGINT)''')
+    s.run('CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id)')
+    s.run('''CREATE TABLE IF NOT EXISTS invitations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash TEXT NOT NULL UNIQUE,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        business_id INTEGER NOT NULL REFERENCES businesses(id),
+        created_by INTEGER NOT NULL REFERENCES users(id),
+        created_at BIGINT NOT NULL,
+        expires_at BIGINT NOT NULL,
+        used_at BIGINT)''')
+    s.run('CREATE INDEX IF NOT EXISTS idx_invitations_user ON invitations(user_id)')
+
+
 # Numéro, description, étape. Ajouter à la fin uniquement ; ne jamais renuméroter.
 MIGRATIONS = [
     (1, 'Schéma ZIDLY 1.1', schema_1_1),
     (2, 'ZIDLY 1.2 : produits, ventes par produits, idempotence', products_and_sales_1_2),
     (3, 'Registre v2 : soldes, annulations chiffrées, registre non modifiable', ledger_v2),
     (4, 'Journal d’audit non modifiable', audit_log),
+    (5, 'Sessions révocables et invitations des caissiers', sessions_and_invitations),
 ]
 LATEST = MIGRATIONS[-1][0]
 

@@ -15,6 +15,13 @@
 
 Après le déploiement, consultez dans les journaux l’événement `auth.login` : `forwarded_hops` doit valoir 1 pour un visiteur ordinaire. S’il vaut 2, réglez `ZIDLY_PROXY_HOPS=2`.
 
+**Comptes et sessions — lot E**
+- Mots de passe hachés en Argon2id (`argon2-cffi`). Les anciens hachages PBKDF2 sont remplacés automatiquement à la connexion suivante.
+- Règle unique : 12 caractères minimum (256 maximum) partout. Les comptes existants gardent leur mot de passe actuel.
+- Sessions côté serveur (migration 5) : déconnexion effective immédiatement, « Déconnecter mes autres appareils », fermeture de toutes les sessions au changement de mot de passe. Expiration : 7 jours d’inactivité, 30 jours au maximum.
+- **Au déploiement, tous les utilisateurs devront se reconnecter une fois.**
+- Caissiers : le propriétaire crée une invitation (lien à usage unique, 72 h) ; le caissier choisit lui-même son mot de passe. « Nouveau lien » en cas d’expiration ou d’oubli.
+
 **Journal d’audit — lot D**
 - Chaque action sensible est inscrite dans un journal : connexions (réussies, échouées sur un compte existant), déconnexions, mots de passe, créations de comptes et de cartes, points (crédit, vente, échange, annulation avec motif), récompenses, produits, caissiers, paramètres, identité visuelle, exports CSV, commerces et abonnements.
 - L’action et son entrée d’audit sont enregistrées ensemble ou pas du tout.

@@ -1,5 +1,5 @@
 """Modules de gestion ZIDLY, sur les mêmes règles de séparation des commerces."""
-import csv, io, re, base64, binascii, logging
+import csv, io, re, base64, binascii, logging, time
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
@@ -204,15 +204,34 @@ def install(g):
                   amount_centimes=amount, reference=ref, paid_on=paid)
         flash(req,'Paiement manuel enregistré.'); return redirect('/admin/subscriptions')
 
+    def active_sessions(c, user_id):
+        stamp = int(time.time())
+        return c.execute('SELECT COUNT(*) FROM user_sessions WHERE user_id=? AND revoked_at IS NULL AND expires_at>? AND last_seen>?',
+                         (user_id, stamp, stamp - g['SESSION_IDLE_SECONDS'])).fetchone()[0]
+
     @app.get('/account/password')
     def password_page(req:Request):
-        require(req); return render(req,'password.html')
+        u=require(req)
+        with connection() as c: count=active_sessions(c, u['id'])
+        return render(req,'password.html',session_count=count,password_min=g['PASSWORD_MIN'])
+
+    @app.post('/account/sessions/revoke')
+    def revoke_other_sessions(req:Request):
+        # « Déconnecter mes autres appareils » : téléphone perdu, ordinateur partagé, départ d'un employé.
+        u=require(req)
+        with connection() as c, atomic(c):
+            closed=g['revoke_sessions'](c, u['id'], except_token=req.session.get('sid'))
+            audit(c, req, 'auth.sessions_revoked', actor=u['id'], target_id=u['id'], rows=closed)
+        flash(req, f'{closed} autre{"s" if closed>1 else ""} session{"s" if closed>1 else ""} fermée{"s" if closed>1 else ""}.' if closed
+              else 'Aucune autre session ouverte.')
+        return redirect('/account/password')
 
     @app.post('/account/password')
     def change_password(req:Request):
         u=require(req); f=req.state.form; pw=str(f.get('new_password',''))
-        if not 12<=len(pw)<=256 or pw!=f.get('confirm'):
-            return refuse(req,'Nouveau mot de passe : 12 caractères minimum et confirmation identique.','/account/password')
+        problem=g['password_problem'](pw, str(f.get('confirm','')))
+        if problem:
+            return refuse(req,problem,'/account/password')
         # Avec une session volée, le mot de passe actuel ne peut pas être deviné sans limite.
         if not g['attempt_allowed'](f'password:{u["id"]}', PASSWORD_CHANGE_LIMIT):
             g['log_event']('auth.rate_limited', logging.WARNING, scope='password', user_id=u['id'])
@@ -229,6 +248,7 @@ def install(g):
                                 (password_hash, u['id'], u['session_version']))
             if updated.rowcount != 1:
                 raise HTTPException(409, 'La session a changé. Reconnectez-vous.')
+            g['revoke_sessions'](c, u['id'])   # toutes les sessions, y compris celle-ci
             audit(c, req, 'auth.password_changed', actor=u['id'], target_id=u['id'])
         g['log_event']('auth.password_changed', user_id=u['id'])
         req.session.clear(); flash(req,'Mot de passe changé. Reconnectez-vous.'); return redirect('/login')
