@@ -168,6 +168,79 @@ def move_points(c, business_id, customer_id, delta, lifetime_delta):
     return before, after
 
 
+# ---- Journal d'audit (table audit_log, non modifiable) ----
+# Jamais de mot de passe, d'email, de téléphone ni d'adresse IP dans les détails :
+# des identifiants et des valeurs métier seulement. Le request_id relie l'entrée aux journaux techniques.
+AUDIT_ACTIONS = {
+    'auth.login': 'Connexion', 'auth.login_failed': 'Échec de connexion', 'auth.logout': 'Déconnexion',
+    'auth.password_changed': 'Mot de passe changé', 'auth.password_reset': 'Mot de passe réinitialisé (opérateur)',
+    'account.registered': 'Compte client créé',
+    'business.created': 'Commerce créé', 'business.status_changed': 'Statut du commerce modifié',
+    'business.settings_changed': 'Paramètres modifiés', 'business.branding_changed': 'Identité visuelle modifiée',
+    'subscription.changed': 'Abonnement modifié', 'subscription.payment': 'Paiement enregistré',
+    'staff.created': 'Caissier ajouté', 'staff.access_changed': 'Accès caissier modifié',
+    'customer.created': 'Carte client créée', 'customer.joined': 'Inscription en ligne', 'customer.claimed': 'Carte reliée à un compte',
+    'points.earned': 'Points crédités', 'points.sale': 'Vente par produits', 'points.redeemed': 'Récompense échangée',
+    'points.reversed': 'Opération annulée',
+    'reward.created': 'Récompense ajoutée', 'reward.updated': 'Récompense modifiée', 'reward.status_changed': 'Récompense activée / désactivée',
+    'product.created': 'Produit ajouté', 'product.updated': 'Produit modifié', 'product.status_changed': 'Produit activé / désactivé',
+    'export.clients': 'Export des clients (CSV)', 'export.transactions': 'Export des transactions (CSV)',
+}
+AUDIT_DETAIL_LABELS = {
+    'points': 'points', 'amount_centimes': 'montant (centimes)', 'ledger_id': 'opération', 'reason': 'motif',
+    'name': 'nom', 'cost': 'coût', 'old_name': 'ancien nom', 'old_cost': 'ancien coût', 'active': 'actif',
+    'price_centimes': 'prix (centimes)', 'rate': 'points / 10 DH', 'old_rate': 'ancien barème', 'enabled': 'autorisé',
+    'status': 'statut', 'expires_on': 'échéance', 'monthly_centimes': 'mensualité (centimes)', 'reference': 'référence',
+    'paid_on': 'payé le', 'rows': 'lignes', 'customer_id': 'carte', 'role': 'rôle', 'logo': 'logo', 'color': 'couleur',
+    'cashier_id': 'caissier', 'card': 'carte',
+}
+
+
+def audit(c, req, action, actor=None, business_id=None, target_id=None, **details):
+    """Ajoute une entrée au journal d'audit. Dans une transaction ouverte, l'entrée
+    n'existe que si l'action elle-même est validée."""
+    if action not in AUDIT_ACTIONS:
+        raise ValueError(f'Action d’audit inconnue : {action}')
+    clean = {k: v for k, v in details.items() if v is not None}
+    c.execute('INSERT INTO audit_log(created_at,business_id,actor_user_id,action,target_id,details,request_id) '
+              'VALUES(?,?,?,?,?,?,?)',
+              (now(), business_id, actor, action, target_id,
+               json.dumps(clean, ensure_ascii=False, sort_keys=True)[:2000] if clean else None,
+               getattr(req.state, 'request_id', None) if req is not None else None))
+
+
+@contextmanager
+def atomic(c):
+    """Transaction courte : l'action et son entrée d'audit sont enregistrées ensemble ou pas du tout."""
+    c.execute('BEGIN')
+    try:
+        yield c
+    except BaseException:
+        try:
+            c.execute('ROLLBACK')
+        except Exception:
+            pass
+        raise
+    c.execute('COMMIT')
+
+
+def audit_entries(c, business_id=None, before=None, limit=200):
+    where, params = [], []
+    if business_id is not None:
+        where.append('a.business_id=?'); params.append(business_id)
+    if before:
+        where.append('a.id<?'); params.append(before)
+    rows = [dict(r) for r in c.execute(f'''SELECT a.*, u.name AS actor_name, b.name AS business_name
+        FROM audit_log a LEFT JOIN users u ON u.id=a.actor_user_id LEFT JOIN businesses b ON b.id=a.business_id
+        {('WHERE ' + ' AND '.join(where)) if where else ''} ORDER BY a.id DESC LIMIT {int(limit)}''', tuple(params))]
+    for row in rows:
+        row['label'] = AUDIT_ACTIONS.get(row['action'], row['action'])
+        details = json.loads(row['details']) if row['details'] else {}
+        row['detail_items'] = [(AUDIT_DETAIL_LABELS.get(k, k), ('oui' if v else 'non') if k in ('active', 'enabled') else v)
+                               for k, v in details.items()]
+    return rows
+
+
 def reconcile(c, business_id=None):
     """Lecture seule. Clients dont le solde ou le cumul ne correspond pas au registre.
     Solde attendu = somme des opérations + somme des annulations (compensations).
@@ -540,11 +613,16 @@ def login(req:Request):
     valid = len(password) <= 1024 and verify_password(password, row['password_hash'] if row else DUMMY_PASSWORD_HASH)
     if not row or not valid:
         log_event('auth.login_failed', logging.WARNING)
+        if row:
+            # Compte existant : l'échec est rattaché au compte visé. Adresse inconnue : rien n'est conservé.
+            with connection() as c:
+                audit(c, req, 'auth.login_failed', target_id=row['id'])
         flash(req,'Identifiants incorrects.','error')
         return redirect('/login')
     with connection() as c:
         c.execute('DELETE FROM auth_rate_limits WHERE bucket IN (?,?) AND window_start=?',
                   (ip_account_bucket, account_bucket, window))
+        audit(c, req, 'auth.login', actor=row['id'], role=row['role'])
     # forwarded_hops : nombre d'adresses reçues (jamais les adresses). Pour un visiteur
     # ordinaire, il doit être égal à ZIDLY_PROXY_HOPS ; sinon, ajuster ce réglage.
     log_event('auth.login', user_id=row['id'], role=row['role'], forwarded_hops=len(forwarded_hops(req)))
@@ -557,6 +635,11 @@ def login(req:Request):
 
 @app.post('/logout')
 def logout(req:Request):
+    uid = req.session.get('uid')
+    if uid:
+        with connection() as c:
+            if c.execute('SELECT 1 FROM users WHERE id=?', (uid,)).fetchone():
+                audit(c, req, 'auth.logout', actor=uid)
     req.session.clear()
     return redirect('/')
 
@@ -582,6 +665,7 @@ def register(req:Request):
             c.execute('BEGIN IMMEDIATE')
             cur=c.execute('INSERT INTO users(name,email,password_hash,role,created_at) VALUES (?,?,?,?,?)',
                       (name,email,password_hash,'customer',now()))
+            audit(c, req, 'account.registered', actor=cur.lastrowid, target_id=cur.lastrowid)
             c.execute('COMMIT')
         except INTEGRITY_ERRORS:
             c.execute('ROLLBACK')
@@ -618,6 +702,13 @@ def admin_integrity(req:Request):
         log_event('ledger.reconcile_mismatch', logging.WARNING, customers=len(anomalies))
     return render(req,'admin_integrity.html',anomalies=anomalies,checked=checked,page_title='Contrôle des soldes')
 
+@app.get('/admin/audit', response_class=HTMLResponse)
+def admin_audit(req:Request, business: int | None = Query(default=None, gt=0), before: int | None = Query(default=None, gt=0)):
+    require(req,'admin')
+    with connection() as c:
+        rows=audit_entries(c, business, before)
+    return render(req,'audit.html',entries=rows,scope='admin',filter_business=business,page_title='Journal d’audit')
+
 def slugify(name):
     # « Crêperie L'Étoile » -> « creperie-l-etoile » : lien d'inscription lisible.
     plain = unicodedata.normalize('NFKD', name).encode('ascii', 'ignore').decode('ascii')
@@ -636,7 +727,7 @@ def unique_slug(c, name):
 
 @app.post('/admin/create-business')
 def admin_create_business(req:Request):
-    require(req,'admin')
+    admin_user=require(req,'admin')
     f=req.state.form
     name=str(f.get('business_name','')).strip()[:100]
     owner_name=str(f.get('owner_name','')).strip()[:80]
@@ -656,6 +747,7 @@ def admin_create_business(req:Request):
             c.execute('INSERT INTO business_members(business_id,user_id,role) VALUES (?,?,?)',(bid,uid,'owner'))
             for reward,cost in [('Boisson offerte',15),('Dessert offert',30),('Menu offert',60)]:
                 c.execute('INSERT INTO rewards(business_id,name,cost) VALUES (?,?,?)',(bid,reward,cost))
+            audit(c, req, 'business.created', actor=admin_user['id'], business_id=bid, target_id=bid, name=name)
             c.execute('COMMIT')
     except INTEGRITY_ERRORS:
         flash(req,'Email déjà utilisé. Utilisez une nouvelle adresse pour ce compte démonstration.','error')
@@ -665,9 +757,12 @@ def admin_create_business(req:Request):
 
 @app.post('/admin/toggle/{bid}')
 def admin_toggle(req:Request,bid:int):
-    require(req,'admin')
-    with connection() as c:
-        c.execute('UPDATE businesses SET active=1-active WHERE id=?',(bid,))
+    admin_user=require(req,'admin')
+    with connection() as c, atomic(c):
+        if c.execute('UPDATE businesses SET active=1-active WHERE id=?',(bid,)).rowcount!=1:
+            raise HTTPException(404,'Commerce introuvable.')
+        active=c.execute('SELECT active FROM businesses WHERE id=?',(bid,)).fetchone()[0]
+        audit(c, req, 'business.status_changed', actor=admin_user['id'], business_id=bid, target_id=bid, active=active)
     flash(req,'Statut du commerce mis à jour.')
     return redirect('/admin')
 
@@ -768,9 +863,10 @@ def add_customer(req:Request,bid:int):
     card='ZDL-'+secrets.token_hex(7).upper()
     claim='ZIDLY-'+secrets.token_urlsafe(16)
     try:
-        with connection() as c:
+        with connection() as c, atomic(c):
             cid=c.execute('INSERT INTO customers(business_id,name,phone,card_code,claim_hash,created_at) VALUES(?,?,?,?,?,?)',
                       (bid,name,phone,card,hashlib.sha256(claim.encode()).hexdigest(),now())).lastrowid
+            audit(c, req, 'customer.created', actor=u['id'], business_id=bid, target_id=cid)
     except INTEGRITY_ERRORS:
         flash(req,'Ce numéro figure déjà parmi les clients de ce commerce.','error')
         return redirect(f'/business/{bid}/cashier')
@@ -809,9 +905,11 @@ def earn_points(req:Request,bid:int):
             balances = move_points(c, bid, cid, earned, earned)
             if not balances:
                 c.execute('ROLLBACK');raise HTTPException(404,'Client introuvable dans ce commerce.')
-            c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,amount_centimes,receipt_ref,
+            lid=c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,amount_centimes,receipt_ref,
                balance_before,balance_after,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)''',
-                      (bid,cid,u['id'],'earn',earned,centimes,receipt,*balances,now()))
+                      (bid,cid,u['id'],'earn',earned,centimes,receipt,*balances,now())).lastrowid
+            audit(c, req, 'points.earned', actor=u['id'], business_id=bid, target_id=lid,
+                  customer_id=cid, points=earned, amount_centimes=centimes)
             c.execute('COMMIT')
         except INTEGRITY_ERRORS:
             c.execute('ROLLBACK')
@@ -849,9 +947,11 @@ def redeem_points(req:Request,bid:int):
                 c.execute('ROLLBACK')
                 flash(req,'Points insuffisants ou client introuvable.','error')
                 return redirect(back)
-            c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,reward_id,reward_name,idempotency_key,
+            lid=c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,reward_id,reward_name,idempotency_key,
                 balance_before,balance_after,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-                      (bid,cid,u['id'],'redeem',-reward['cost'],rid,reward['name'],key,*balances,now()))
+                      (bid,cid,u['id'],'redeem',-reward['cost'],rid,reward['name'],key,*balances,now())).lastrowid
+            audit(c, req, 'points.redeemed', actor=u['id'], business_id=bid, target_id=lid,
+                  customer_id=cid, points=-reward['cost'], name=reward['name'])
             c.execute('COMMIT')
         except INTEGRITY_ERRORS:
             # Deux envois simultanés : l'index unique n'en garde qu'un.
@@ -935,8 +1035,9 @@ def rewards_create(req:Request,bid:int):
     if len(name)<2 or not (1<=cost<=100000):
         flash(req,'Renseignez une récompense et un coût de points valide.','error')
         return redirect(f'/business/{bid}/rewards')
-    with connection() as c:
-        c.execute('INSERT INTO rewards(business_id,name,cost) VALUES (?,?,?)',(bid,name,cost))
+    with connection() as c, atomic(c):
+        rid=c.execute('INSERT INTO rewards(business_id,name,cost) VALUES (?,?,?)',(bid,name,cost)).lastrowid
+        audit(c, req, 'reward.created', actor=u['id'], business_id=bid, target_id=rid, name=name, cost=cost)
     flash(req,'Récompense ajoutée.')
     return redirect(f'/business/{bid}/rewards')
 
@@ -951,17 +1052,24 @@ def rewards_update(req:Request,bid:int,rid:int):
     if len(name)<2 or not (1<=cost<=100000):
         flash(req,'Renseignez un intitulé et un coût de points valide (1 à 100 000).','error')
         return redirect(f'/business/{bid}/rewards')
-    with connection() as c:
-        cur=c.execute('UPDATE rewards SET name=?,cost=? WHERE id=? AND business_id=?',(name,cost,rid,bid))
-    if cur.rowcount!=1: raise HTTPException(404,'Récompense introuvable.')
+    with connection() as c, atomic(c):
+        old=c.execute('SELECT name,cost FROM rewards WHERE id=? AND business_id=?',(rid,bid)).fetchone()
+        if not old: raise HTTPException(404,'Récompense introuvable.')
+        c.execute('UPDATE rewards SET name=?,cost=? WHERE id=? AND business_id=?',(name,cost,rid,bid))
+        audit(c, req, 'reward.updated', actor=u['id'], business_id=bid, target_id=rid,
+              name=name, cost=cost, old_name=old['name'] if old['name']!=name else None,
+              old_cost=old['cost'] if old['cost']!=cost else None)
     flash(req,'Récompense modifiée.')
     return redirect(f'/business/{bid}/rewards')
 
 @app.post('/business/{bid}/rewards/{rid}/toggle')
 def rewards_toggle(req:Request,bid:int,rid:int):
     u,b=business_access(req,bid,owner=True)
-    with connection() as c:
-        c.execute('UPDATE rewards SET active=1-active WHERE id=? AND business_id=?',(rid,bid))
+    with connection() as c, atomic(c):
+        if c.execute('UPDATE rewards SET active=1-active WHERE id=? AND business_id=?',(rid,bid)).rowcount==1:
+            row=c.execute('SELECT name,active FROM rewards WHERE id=?',(rid,)).fetchone()
+            audit(c, req, 'reward.status_changed', actor=u['id'], business_id=bid, target_id=rid,
+                  name=row['name'], active=row['active'])
     return redirect(f'/business/{bid}/rewards')
 
 @app.get('/business/{bid}/settings', response_class=HTMLResponse)
@@ -971,6 +1079,15 @@ def settings(req:Request,bid:int):
         members=[dict(x) for x in c.execute('''SELECT u.id,u.name,u.email,bm.role,bm.enabled FROM business_members bm JOIN users u ON u.id=bm.user_id WHERE bm.business_id=?''',(bid,))]
         product_count = c.execute('SELECT COUNT(*) FROM dishes WHERE business_id=? AND active=1', (bid,)).fetchone()[0]
     return render(req,'settings.html',business=b,members=members,product_count=product_count)
+
+
+@app.get('/business/{bid}/audit', response_class=HTMLResponse)
+def business_audit(req: Request, bid: int, before: int | None = Query(default=None, gt=0)):
+    # Réservé au propriétaire : uniquement les entrées de son commerce.
+    _, business = business_access(req, bid, owner=True)
+    with connection() as c:
+        rows = audit_entries(c, bid, before)
+    return render(req, 'audit.html', business=business, entries=rows, scope='business', page_title='Journal d’audit')
 
 
 @app.get('/business/{bid}/products', response_class=HTMLResponse)
@@ -997,7 +1114,7 @@ def product_price(value):
 @app.post('/business/{bid}/dishes')
 def save_dish(req: Request, bid: int):
     # Ajout ou modification d'un produit (nom, description, prix, points, photo).
-    business_access(req, bid, owner=True)
+    user, _ = business_access(req, bid, owner=True)
     f = req.state.form
     back = f'/business/{bid}/products'
     name = str(f.get('name', '')).strip()
@@ -1022,10 +1139,12 @@ def save_dish(req: Request, bid: int):
         flash(req, str(err), 'error')
         return redirect(back)
     try:
-        with connection() as c:
+        with connection() as c, atomic(c):
             if dish_id is None:
-                c.execute('INSERT INTO dishes(business_id,name,description,price_centimes,points,image_jpeg) VALUES(?,?,?,?,?,?)',
-                          (bid, name, description, price, points, image))
+                new_id = c.execute('INSERT INTO dishes(business_id,name,description,price_centimes,points,image_jpeg) VALUES(?,?,?,?,?,?)',
+                                   (bid, name, description, price, points, image)).lastrowid
+                audit(c, req, 'product.created', actor=user['id'], business_id=bid, target_id=new_id,
+                      name=name, price_centimes=price, points=points)
             else:
                 result = c.execute('UPDATE dishes SET name=?,description=?,price_centimes=?,points=? WHERE business_id=? AND id=?',
                                    (name, description, price, points, bid, dish_id))
@@ -1033,6 +1152,8 @@ def save_dish(req: Request, bid: int):
                     raise HTTPException(404, 'Produit introuvable dans ce commerce.')
                 if image is not None or f.get('remove_image') == '1':
                     c.execute('UPDATE dishes SET image_jpeg=? WHERE business_id=? AND id=?', (image, bid, dish_id))
+                audit(c, req, 'product.updated', actor=user['id'], business_id=bid, target_id=dish_id,
+                      name=name, price_centimes=price, points=points)
     except INTEGRITY_ERRORS:
         flash(req, 'Un produit porte déjà ce nom dans votre catalogue.', 'error')
         return redirect(back)
@@ -1043,11 +1164,14 @@ def save_dish(req: Request, bid: int):
 @app.post('/business/{bid}/dishes/{did}/toggle')
 def toggle_dish(req: Request, bid: int, did: int):
     # Désactiver retire le produit de la vente ; l'historique garde ses lignes.
-    business_access(req, bid, owner=True)
-    with connection() as c:
+    user, _ = business_access(req, bid, owner=True)
+    with connection() as c, atomic(c):
         cur = c.execute('UPDATE dishes SET active=1-active WHERE id=? AND business_id=?', (did, bid))
-    if cur.rowcount != 1:
-        raise HTTPException(404, 'Produit introuvable dans ce commerce.')
+        if cur.rowcount != 1:
+            raise HTTPException(404, 'Produit introuvable dans ce commerce.')
+        row = c.execute('SELECT name, active FROM dishes WHERE id=?', (did,)).fetchone()
+        audit(c, req, 'product.status_changed', actor=user['id'], business_id=bid, target_id=did,
+              name=row['name'], active=row['active'])
     flash(req, 'Disponibilité du produit mise à jour.')
     return redirect(f'/business/{bid}/products')
 
@@ -1072,8 +1196,10 @@ def settings_save(req:Request,bid:int):
     if not name or not 1<=rate<=100:
         flash(req,'Nom et barème valides requis (1 à 100 points / 10 DH).','error')
         return redirect(f'/business/{bid}/settings')
-    with connection() as c:
+    with connection() as c, atomic(c):
         c.execute('UPDATE businesses SET name=?,points_per_10mad=? WHERE id=?',(name,rate,bid))
+        audit(c, req, 'business.settings_changed', actor=u['id'], business_id=bid, target_id=bid, name=name, rate=rate,
+              old_rate=b['points_per_10mad'] if b['points_per_10mad']!=rate else None)
     flash(req,'Paramètres enregistrés.')
     return redirect(f'/business/{bid}/settings')
 
@@ -1094,6 +1220,7 @@ def add_cashier(req:Request,bid:int):
             uid=c.execute('INSERT INTO users(name,email,password_hash,role,created_at) VALUES(?,?,?,?,?)',
                   (name,email,password_hash,'merchant',now())).lastrowid
             c.execute('INSERT INTO business_members(business_id,user_id,role) VALUES(?,?,?)',(bid,uid,'cashier'))
+            audit(c, req, 'staff.created', actor=u['id'], business_id=bid, target_id=uid, name=name)
             c.execute('COMMIT')
     except INTEGRITY_ERRORS:
         flash(req,'Email déjà attribué à un autre compte.','error')
@@ -1145,6 +1272,8 @@ def claim(req:Request):
             flash(req,'Code incorrect, expiré ou déjà utilisé.','error')
             return redirect('/wallet/claim')
         c.execute('UPDATE customers SET linked_user_id=?,claim_hash=NULL WHERE id=?',(u['id'],row['id']))
+        business_id=c.execute('SELECT business_id FROM customers WHERE id=?',(row['id'],)).fetchone()[0]
+        audit(c, req, 'customer.claimed', actor=u['id'], business_id=business_id, target_id=row['id'])
         c.execute('COMMIT')
     flash(req,'Carte liée à votre compte ZIDLY avec succès !')
     return redirect('/wallet')
@@ -1241,9 +1370,10 @@ def join_express(req:Request,slug:str):
         return redirect(f'/join/{slug}')
     card='ZDL-'+secrets.token_hex(12).upper()
     claim='ZIDLY-'+secrets.token_urlsafe(20)
-    with connection() as c:
+    with connection() as c, atomic(c):
         cid=c.execute('''INSERT INTO customers(business_id,name,card_code,claim_hash,created_at)
             VALUES(?,?,?,?,?)''',(business['id'],name,card,hashlib.sha256(claim.encode()).hexdigest(),now())).lastrowid
+        audit(c, req, 'customer.joined', business_id=business['id'], target_id=cid)
     guest_ids=req.session.get('guest_cards',[])
     if not isinstance(guest_ids,list): guest_ids=[]
     req.session['guest_cards']=(guest_ids+[cid])[-20:]
@@ -1275,6 +1405,7 @@ def join_register(req:Request,slug:str):
                     (name,email,password_hash,'customer',now())).lastrowid
                 cid=c.execute('''INSERT INTO customers(business_id,name,linked_user_id,card_code,created_at)
                     VALUES(?,?,?,?,?)''',(business['id'],name,uid,'ZDL-'+secrets.token_hex(8).upper(),now())).lastrowid
+                audit(c, req, 'customer.joined', actor=uid, business_id=business['id'], target_id=cid)
                 c.execute('COMMIT')
         except INTEGRITY_ERRORS:
             flash(req,'Ce compte existe déjà. Connectez-vous pour créer votre carte.','error')
@@ -1292,6 +1423,7 @@ def join_register(req:Request,slug:str):
                 try:
                     cid=c.execute('''INSERT INTO customers(business_id,name,linked_user_id,card_code,created_at)
                         VALUES(?,?,?,?,?)''',(business['id'],user['name'],user['id'],'ZDL-'+secrets.token_hex(12).upper(),now())).lastrowid
+                    audit(c, req, 'customer.joined', actor=user['id'], business_id=business['id'], target_id=cid)
                 except INTEGRITY_ERRORS:
                     c.execute('ROLLBACK')
                     flash(req,'Impossible de créer votre carte. Contactez le restaurant.','error')
@@ -1514,9 +1646,11 @@ if __name__=='__main__':
         email=input('Email du compte : ').strip().lower()
         pw=getpass.getpass('Nouveau mot de passe (12 caractères minimum) : ')
         if not 12 <= len(pw) <= 1024 or pw!=getpass.getpass('Confirmer : '): raise SystemExit('Mot de passe invalide.')
-        with connection() as c:
+        with connection() as c, atomic(c):
             cur=c.execute('UPDATE users SET password_hash=?,session_version=session_version+1 WHERE email=?',(hash_password(pw),email))
             if cur.rowcount!=1: raise SystemExit('Compte introuvable.')
+            target=c.execute('SELECT id FROM users WHERE email=?',(email,)).fetchone()[0]
+            audit(c, None, 'auth.password_reset', target_id=target)
         print('Mot de passe réinitialisé. Sessions invalidées.')
     elif '--seed-demo' in sys.argv:
         seed_demo()

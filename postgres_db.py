@@ -17,7 +17,7 @@ def row_factory(cursor):
     return lambda values: Row(names, values)
 
 # These queries are internal, not supplied by a user.
-INSERT_ID = re.compile(r'^\s*INSERT INTO (users|businesses|customers|rewards|ledger|subscription_payments)\s*\(', re.I)
+INSERT_ID = re.compile(r'^\s*INSERT INTO (users|businesses|customers|rewards|dishes|ledger|subscription_payments)\s*\(', re.I)
 
 def translate(sql, params=()):
     sql=sql.strip()

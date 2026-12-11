@@ -14,6 +14,7 @@ Ce guide s’applique à chaque mise à jour de ZIDLY qui touche la base de donn
 | 1 | Schéma ZIDLY 1.1 | Aucun : la base de production 1.1 est simplement enregistrée |
 | 2 | ZIDLY 1.2 : produits, ventes, idempotence | Ajoute des colonnes à `dishes` et `ledger`, la table `ledger_items` et deux index. Aucune donnée modifiée |
 | 3 | Registre v2 | Ajoute les soldes avant/après (`ledger`, `reversals`), vides pour l’historique existant, et des déclencheurs : `ledger`, `ledger_items` et `reversals` ne peuvent plus être modifiés ni supprimés, même directement en base. Aucune donnée modifiée |
+| 4 | Journal d’audit | Ajoute la table `audit_log`, non modifiable et non supprimable (déclencheurs). Aucune donnée modifiée |
 
 **Conséquence de la migration 3 :** une correction de points ne se fait plus jamais en modifiant le registre. On enregistre une opération compensatrice (annulation, ou nouvelle opération). Supprimer un client ou un commerce qui a des opérations est désormais refusé par la base. Une future fonction de suppression de compte (loi 09-08) devra anonymiser le client au lieu d’effacer son historique de points.
 

@@ -37,6 +37,7 @@ def decode_image(raw, box, fmt):
 
 def install(g):
     app, connection, render, require, access, flash, redirect, now = (g[k] for k in ('app','connection','render','require','business_access','flash','redirect','now'))
+    audit, atomic = g['audit'], g['atomic']
     def refuse(req, message, path):
         flash(req, message, 'error'); return redirect(path)
     def money(value, allow_zero=False):
@@ -106,20 +107,26 @@ def install(g):
             if not balances:
                 c.execute('ROLLBACK'); return refuse(req,'Annulation impossible : les points ont déjà été dépensés.',back)
             c.execute('INSERT INTO reversals(ledger_id,actor_user_id,reason,created_at,points_delta,balance_before,balance_after) '
-                      'VALUES(?,?,?,?,?,?,?)',(lid,u['id'],reason,now(),delta,*balances)); c.execute('COMMIT')
+                      'VALUES(?,?,?,?,?,?,?)',(lid,u['id'],reason,now(),delta,*balances))
+            audit(c, req, 'points.reversed', actor=u['id'], business_id=bid, target_id=lid,
+                  customer_id=row['customer_id'], points=delta, reason=reason)
+            c.execute('COMMIT')
         flash(req,'Transaction annulée, historique conservé.'); return redirect(back)
 
     @app.get('/business/{bid}/export/{kind}.csv')
     def export(req:Request,bid:int,kind:str,start:str='',end:str='',q:str=''):
-        access(req,bid,owner=True)
+        u,_=access(req,bid,owner=True)
         with connection() as c:
             if kind=='clients':
                 rows=c.execute('SELECT id,name,phone,points,lifetime_points,created_at FROM customers WHERE business_id=? ORDER BY id',(bid,)).fetchall()
+                # Export de données personnelles : tracé (loi 09-08).
+                audit(c, req, 'export.clients', actor=u['id'], business_id=bid, rows=len(rows))
                 return csv_file('clients.csv',['ID','Nom','Téléphone','Points','Cumul','Création'],rows)
             if kind=='transactions':
                 # Mêmes filtres que l'écran ; colonnes d'origine conservées, détails ajoutés à la fin.
                 try: rows=ledger_rows(c,bid,start,end,q,100000)
                 except Invalid as err: return refuse(req,str(err),f'/business/{bid}/transactions')
+                audit(c, req, 'export.transactions', actor=u['id'], business_id=bid, rows=len(rows))
                 rows.reverse()
                 return csv_file('transactions.csv',['ID','Client','Type','Points','Montant (centimes)','Ticket','Date','Motif annulation','Nom du client','Employé','Produits'],
                                 [[t['id'],t['customer_id'],t['kind'],t['points_delta'],t['amount_centimes'],t['receipt_ref'],t['created_at'],t['reason'],
@@ -128,15 +135,17 @@ def install(g):
 
     @app.post('/business/{bid}/staff/{uid}/toggle')
     def staff_toggle(req:Request,bid:int,uid:int):
-        access(req,bid,owner=True)
-        with connection() as c:
+        u,_=access(req,bid,owner=True)
+        with connection() as c, atomic(c):
             cur=c.execute("UPDATE business_members SET enabled=1-enabled WHERE business_id=? AND user_id=? AND role='cashier'",(bid,uid))
             if cur.rowcount!=1: raise HTTPException(404,'Caissier introuvable.')
+            enabled=c.execute('SELECT enabled FROM business_members WHERE business_id=? AND user_id=?',(bid,uid)).fetchone()[0]
+            audit(c, req, 'staff.access_changed', actor=u['id'], business_id=bid, target_id=uid, enabled=enabled)
         flash(req,'Accès caissier mis à jour.'); return redirect(f'/business/{bid}/settings')
 
     @app.post('/business/{bid}/branding')
     def branding(req:Request,bid:int):
-        access(req,bid,owner=True); f=req.state.form; color=str(f.get('color',''))
+        u,_=access(req,bid,owner=True); f=req.state.form; color=str(f.get('color',''))
         back=f'/business/{bid}/settings'
         if not re.fullmatch(r'#[0-9a-fA-F]{6}',color): return refuse(req,'Couleur invalide.',back)
         raw=str(f.get('logo','')); logo=None
@@ -144,11 +153,13 @@ def install(g):
             if len(raw)>2800000: return refuse(req,'Logo trop volumineux (2 Mo maximum).',back)
             try: logo=decode_image(raw,(256,256),'PNG')
             except Invalid as err: return refuse(req,str(err),back)
-        with connection() as c:
+        with connection() as c, atomic(c):
             if logo is not None or f.get('remove_logo') == '1':
                 c.execute('UPDATE businesses SET brand_color=?, logo_png=? WHERE id=?', (color, logo, bid))
             else:
                 c.execute('UPDATE businesses SET brand_color=? WHERE id=?', (color, bid))
+            audit(c, req, 'business.branding_changed', actor=u['id'], business_id=bid, target_id=bid, color=color,
+                  logo='nouveau' if logo is not None else 'retiré' if f.get('remove_logo') == '1' else None)
         flash(req,'Identité du commerce enregistrée.'); return redirect(f'/business/{bid}/settings')
 
     @app.get('/brand/{bid}.png')
@@ -168,25 +179,29 @@ def install(g):
 
     @app.post('/admin/subscriptions/{bid}')
     def subscription_save(req:Request,bid:int):
-        require(req,'admin'); f=req.state.form; status=str(f.get('status',''))
+        admin_user=require(req,'admin'); f=req.state.form; status=str(f.get('status',''))
         if status not in ('trial','active','expired','cancelled'): return refuse(req,'Statut invalide.','/admin/subscriptions')
         try: expiry=valid_date(f['expires_on']) if f.get('expires_on') else None; amount=money(f.get('monthly','0'),True)
         except Invalid as err: return refuse(req,str(err),'/admin/subscriptions')
-        with connection() as c:
+        with connection() as c, atomic(c):
             if not c.execute('SELECT 1 FROM businesses WHERE id=?',(bid,)).fetchone(): raise HTTPException(404,'Commerce introuvable.')
             c.execute('INSERT INTO subscriptions VALUES(?,?,?,?) ON CONFLICT(business_id) DO UPDATE SET status=excluded.status,expires_on=excluded.expires_on,monthly_centimes=excluded.monthly_centimes',(bid,status,expiry,amount))
+            audit(c, req, 'subscription.changed', actor=admin_user['id'], business_id=bid, target_id=bid,
+                  status=status, expires_on=expiry, monthly_centimes=amount)
         flash(req,'Abonnement enregistré. La suspension reste manuelle.'); return redirect('/admin/subscriptions')
 
     @app.post('/admin/subscriptions/{bid}/payment')
     def payment(req:Request,bid:int):
-        require(req,'admin'); f=req.state.form; ref=str(f.get('reference','')).strip()[:100]; back='/admin/subscriptions'
+        admin_user=require(req,'admin'); f=req.state.form; ref=str(f.get('reference','')).strip()[:100]; back='/admin/subscriptions'
         try: amount=money(f.get('amount','0')); paid=valid_date(f.get('paid_on',''))
         except Invalid as err: return refuse(req,str(err),back)
         if not ref: return refuse(req,'Référence de paiement obligatoire.',back)
-        with connection() as c:
+        with connection() as c, atomic(c):
             if not c.execute('SELECT 1 FROM businesses WHERE id=?',(bid,)).fetchone(): raise HTTPException(404,'Commerce introuvable.')
             cur=c.execute('INSERT OR IGNORE INTO subscription_payments(business_id,amount_centimes,reference,paid_on) VALUES(?,?,?,?)',(bid,amount,ref,paid))
             if cur.rowcount!=1: return refuse(req,'Paiement déjà enregistré avec cette référence.',back)
+            audit(c, req, 'subscription.payment', actor=admin_user['id'], business_id=bid, target_id=bid,
+                  amount_centimes=amount, reference=ref, paid_on=paid)
         flash(req,'Paiement manuel enregistré.'); return redirect('/admin/subscriptions')
 
     @app.get('/account/password')
@@ -208,11 +223,12 @@ def install(g):
         if not row or not g['verify_password'](str(f.get('current', '')), row[0]):
             return refuse(req,'Mot de passe actuel incorrect.','/account/password')
         password_hash = g['hash_password'](pw)
-        with connection() as c:
+        with connection() as c, atomic(c):
             updated = c.execute('UPDATE users SET password_hash=?,session_version=session_version+1 '
                                 'WHERE id=? AND session_version=?',
                                 (password_hash, u['id'], u['session_version']))
-        if updated.rowcount != 1:
-            raise HTTPException(409, 'La session a changé. Reconnectez-vous.')
+            if updated.rowcount != 1:
+                raise HTTPException(409, 'La session a changé. Reconnectez-vous.')
+            audit(c, req, 'auth.password_changed', actor=u['id'], target_id=u['id'])
         g['log_event']('auth.password_changed', user_id=u['id'])
         req.session.clear(); flash(req,'Mot de passe changé. Reconnectez-vous.'); return redirect('/login')

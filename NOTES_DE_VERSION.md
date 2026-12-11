@@ -15,6 +15,13 @@
 
 Après le déploiement, consultez dans les journaux l’événement `auth.login` : `forwarded_hops` doit valoir 1 pour un visiteur ordinaire. S’il vaut 2, réglez `ZIDLY_PROXY_HOPS=2`.
 
+**Journal d’audit — lot D**
+- Chaque action sensible est inscrite dans un journal : connexions (réussies, échouées sur un compte existant), déconnexions, mots de passe, créations de comptes et de cartes, points (crédit, vente, échange, annulation avec motif), récompenses, produits, caissiers, paramètres, identité visuelle, exports CSV, commerces et abonnements.
+- L’action et son entrée d’audit sont enregistrées ensemble ou pas du tout.
+- Le journal ne peut être ni modifié ni supprimé, même directement en base.
+- Aucun mot de passe, email, téléphone, code de liaison ni adresse IP n’y figure : seulement des identifiants et des valeurs métier, plus une référence qui le relie aux journaux techniques.
+- Consultation : le propriétaire voit le journal de son commerce (menu Gestion), l’administrateur voit tout le journal, filtrable par commerce. Les caissiers n’y ont pas accès.
+
 **Registre des points — lot C**
 - Chaque achat, échange et annulation enregistre le solde avant et après. L’historique d’un client affiche le solde après chaque opération.
 - Une annulation est une opération compensatrice chiffrée : l’opération d’origine reste intacte.

@@ -1,0 +1,16 @@
+{% extends 'base.html' %}{% block title %}Journal d’audit{% endblock %}{% block content %}
+<div class="section-heading"><div><div class="eyebrow">{{ 'ZIDLY / CENTRE DE CONTRÔLE' if scope == 'admin' else business.name|upper ~ ' / GESTION' }}</div><h1>Journal d’audit</h1><p>Qui a fait quoi, et quand. Ce journal ne peut être ni modifié ni supprimé.{% if scope == 'admin' and filter_business %} Commerce #{{ filter_business }} uniquement — <a href="/admin/audit">tout afficher</a>.{% endif %}</p></div></div>
+<section class="card"><div class="table-wrap"><table>
+<thead><tr><th scope="col">Date</th>{% if scope == 'admin' %}<th scope="col">Commerce</th>{% endif %}<th scope="col">Action</th><th scope="col">Par</th><th scope="col">Détails</th></tr></thead>
+<tbody>
+{% for e in entries %}<tr>
+<td class="muted small">{{ e.created_at }}</td>
+{% if scope == 'admin' %}<td>{% if e.business_id %}<a href="/admin/audit?business={{ e.business_id }}">{{ e.business_name }}</a>{% else %}<span class="muted">—</span>{% endif %}</td>{% endif %}
+<td><strong>{{ e.label }}</strong>{% if e.target_id %}<div class="muted small">#{{ e.target_id }}</div>{% endif %}</td>
+<td>{{ e.actor_name or ('Visiteur' if e.action == 'customer.joined' else 'Système') }}</td>
+<td class="small">{% for label, value in e.detail_items %}<div><span class="muted">{{ label }} :</span> {{ value }}</div>{% else %}<span class="muted">—</span>{% endfor %}{% if e.request_id %}<div class="muted small">réf. {{ e.request_id }}</div>{% endif %}</td>
+</tr>{% else %}<tr><td colspan="{{ 5 if scope == 'admin' else 4 }}" class="empty-row">Aucune action enregistrée pour le moment.</td></tr>{% endfor %}
+</tbody></table></div>
+{% if entries|length == 200 %}<div class="note"><a class="btn btn-tiny btn-outline" href="?{% if filter_business %}business={{ filter_business }}&amp;{% endif %}before={{ entries[-1].id }}">Entrées plus anciennes →</a></div>{% endif %}
+</section>
+{% endblock %}

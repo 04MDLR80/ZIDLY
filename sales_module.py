@@ -214,6 +214,10 @@ def install(g):
             c.execute('BEGIN IMMEDIATE')
             try:
                 status, value = write_sale(c, bid, user['id'], cid, cart, key, sig, receipt)
+                if status == 'created':
+                    sale = c.execute('SELECT points_delta, amount_centimes FROM ledger WHERE id=?', (value,)).fetchone()
+                    g['audit'](c, req, 'points.sale', actor=user['id'], business_id=bid, target_id=value,
+                               customer_id=cid, points=sale[0], amount_centimes=sale[1])
                 c.execute('COMMIT' if status == 'created' else 'ROLLBACK')
             except INTEGRITY_ERRORS:
                 # Filet de sécurité : ticket ou clé enregistrés entre-temps. Rien n'est écrit.

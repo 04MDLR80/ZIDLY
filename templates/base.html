@@ -25,7 +25,7 @@
     {% if user.role=='admin' %}
       <a href="/admin" class="side-link {{ 'selected' if path=='/admin' else '' }}">{{ icon('grid') }}<span>Vue générale</span></a>
       <a href="/admin#businesses" class="side-link">{{ icon('store') }}<span>Établissements</span></a>
-      <a href="/admin/subscriptions" class="side-link">{{ icon('grid') }}<span>Abonnements</span></a><a href="/admin/integrity" class="side-link {{ 'selected' if path=='/admin/integrity' else '' }}">{{ icon('grid') }}<span>Contrôle des soldes</span></a><a href="/admin#new-business" class="side-link">{{ icon('plus-square') }}<span>Ajouter un commerce</span></a>
+      <a href="/admin/subscriptions" class="side-link">{{ icon('grid') }}<span>Abonnements</span></a><a href="/admin/integrity" class="side-link {{ 'selected' if path=='/admin/integrity' else '' }}">{{ icon('grid') }}<span>Contrôle des soldes</span></a><a href="/admin/audit" class="side-link {{ 'selected' if path=='/admin/audit' else '' }}">{{ icon('grid') }}<span>Journal d’audit</span></a><a href="/admin#new-business" class="side-link">{{ icon('plus-square') }}<span>Ajouter un commerce</span></a>
     {% elif user.role=='merchant' %}
       {% if business %}
         {% if business.member_role=='owner' %}
@@ -37,7 +37,7 @@
         <a href="/business/{{ business.id }}/join-qr" class="side-link {{ 'selected' if '/join-qr' in path else '' }}">{{ icon('scan') }}<span>QR d’inscription</span></a>
         <a href="/business/{{ business.id }}/customers" class="side-link {{ 'selected' if '/customers' in path else '' }}">{{ icon('users') }}<span>Clients</span></a>
         <a href="/business/{{ business.id }}/rewards" class="side-link {{ 'selected' if '/rewards' in path else '' }}">{{ icon('gift') }}<span>Récompenses</span></a>
-        <div class="sidebar-section-label second-label">GESTION</div><a href="/business/{{ business.id }}/products" class="side-link {{ 'selected' if '/products' in path else '' }}">{{ icon('box') }}<span>Produits</span></a><a class="side-link {{ 'selected' if '/transactions' in path else '' }}" href="/business/{{ business.id }}/transactions">{{ icon('grid') }}<span>Transactions</span></a>
+        <div class="sidebar-section-label second-label">GESTION</div><a href="/business/{{ business.id }}/products" class="side-link {{ 'selected' if '/products' in path else '' }}">{{ icon('box') }}<span>Produits</span></a><a class="side-link {{ 'selected' if '/transactions' in path else '' }}" href="/business/{{ business.id }}/transactions">{{ icon('grid') }}<span>Transactions</span></a><a class="side-link {{ 'selected' if '/audit' in path else '' }}" href="/business/{{ business.id }}/audit">{{ icon('grid') }}<span>Journal d’audit</span></a>
         <a href="/business/{{ business.id }}/settings" class="side-link {{ 'selected' if '/settings' in path else '' }}">{{ icon('settings') }}<span>Paramètres</span></a>
         {% endif %}
       {% else %}
