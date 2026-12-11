@@ -29,7 +29,7 @@ Le `Dockerfile` fourni est également disponible pour un déploiement Docker. Il
 | `ZIDLY_PUBLIC_URL` | URL HTTPS publique, sans sous-chemin. Render fournit son URL par défaut si cette variable est absente. |
 | `ZIDLY_CONTACT_EMAIL` | Adresse commerciale active pour les demandes de démo |
 | `ZIDLY_PRIVACY_URL` | URL HTTPS de votre politique de confidentialité, affichée dans le pied de page |
-| `FORWARDED_ALLOW_IPS` | `*` sur Render (déjà défini dans `render.yaml`), car le service n’est joignable que par le proxy Render. Ailleurs : adresses ou plages des proxys de confiance uniquement. Sans cette variable, tous les visiteurs partagent les mêmes compteurs de connexion et d’inscription. |
+| `ZIDLY_PROXY_HOPS` | `1` sur Render (déjà défini dans `render.yaml`) : nombre de proxys de confiance qui ajoutent l’adresse du visiteur à `X-Forwarded-For`. L’application lit l’adresse placée par ce proxy, en partant de la droite ; ce que le visiteur écrit lui-même est ignoré. `0` (par défaut) si l’application est jointe directement. Ne définissez pas `FORWARDED_ALLOW_IPS=*` : uvicorn prendrait alors l’adresse la plus à gauche, que le visiteur peut inventer. |
 
 Utilisez le même secret pour toutes les répliques de cet environnement. Une rotation invalide les sessions. Avec un domaine personnalisé, configurez aussi `ZIDLY_PUBLIC_URL` et vérifiez que le QR du commerce pointe vers ce domaine. Render peut utiliser son domaine vérifié pour le contrôle d’état.
 

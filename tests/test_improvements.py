@@ -40,7 +40,8 @@ def test_cashier_keeps_selected_customer_after_operations():
         assert 'Montant invalide' in error.text and 'CLIENT SÉLECTIONNÉ' in error.text
         with sqlite3.connect(DB_PATH) as c:
             rid = c.execute('SELECT id FROM rewards WHERE business_id=1 AND cost=15').fetchone()[0]
-        redeemed = owner.post('/business/1/redeem', data={'csrf': token, 'customer_id': 1, 'reward_id': rid})
+        redeemed = owner.post('/business/1/redeem', data={'csrf': token, 'customer_id': 1, 'reward_id': rid,
+                                                            'key': uuid4().hex})
         assert 'CLIENT SÉLECTIONNÉ' in redeemed.text and redeemed.url.params['cid'] == '1'
         # Un client d'un autre commerce n'est jamais affiché par son identifiant.
         other = owner.get('/business/1/cashier', params={'cid': 2})

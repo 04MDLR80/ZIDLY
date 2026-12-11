@@ -7,7 +7,9 @@ import hashlib
 import getpass
 import hmac
 import io
+import ipaddress
 import json
+import logging
 import zipfile
 import subprocess
 import tempfile
@@ -62,6 +64,14 @@ if PRODUCTION and (
     raise RuntimeError('Production : clé secrète (32+ caractères), URL HTTPS et ZIDLY_HTTPS=1 obligatoires.')
 if PRODUCTION and not DATABASE_URL:
     raise RuntimeError('Production : DATABASE_URL PostgreSQL obligatoire.')
+# Nombre de proxys de confiance qui ajoutent l'adresse du visiteur à X-Forwarded-For
+# (1 sur Render). 0 : l'application est jointe directement, l'en-tête est ignoré.
+try:
+    PROXY_HOPS = int(os.getenv('ZIDLY_PROXY_HOPS', '0') or 0)
+except ValueError:
+    PROXY_HOPS = -1
+if not 0 <= PROXY_HOPS <= 5:
+    raise RuntimeError('ZIDLY_PROXY_HOPS doit être un entier de 0 à 5.')
 KEYFILE = INSTANCE / '.local_session_key'
 if os.getenv('ZIDLY_SECRET_KEY'):
     SESSION_SECRET = os.environ['ZIDLY_SECRET_KEY']
@@ -72,6 +82,30 @@ else:
     KEYFILE.write_text(SESSION_SECRET)
     try: KEYFILE.chmod(0o600)
     except OSError: pass
+
+
+class JsonLogFormatter(logging.Formatter):
+    """Une ligne JSON par événement, lisible dans les journaux de l'hébergeur."""
+    def format(self, record):
+        entry = {'time': datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec='milliseconds'),
+                 'level': record.levelname.lower(), 'event': record.getMessage(),
+                 **getattr(record, 'fields', {})}
+        if record.exc_info:
+            entry['error'] = self.formatException(record.exc_info)
+        return json.dumps(entry, ensure_ascii=False, default=str)
+
+
+log = logging.getLogger('zidly')
+if not log.handlers:
+    _log_handler = logging.StreamHandler(sys.stdout)
+    _log_handler.setFormatter(JsonLogFormatter())
+    log.addHandler(_log_handler)
+    log.setLevel(logging.INFO)
+
+
+def log_event(event, level=logging.INFO, **fields):
+    # Jamais de mot de passe, d'e-mail, de téléphone ni de code de carte dans les journaux.
+    log.log(level, event, extra={'fields': fields})
 
 @asynccontextmanager
 async def lifespan(_app):
@@ -198,7 +232,11 @@ ADDED_COLUMNS = [
     ('dishes', 'price_centimes', 'INTEGER CHECK(price_centimes >= 0)'),
     ('dishes', 'active', 'INTEGER NOT NULL DEFAULT 1'),
     ('ledger', 'idempotency_key', 'TEXT'),
+    # Nom de la récompense au moment de l'échange (l'historique ne suit pas les renommages).
+    ('ledger', 'reward_name', 'TEXT'),
 ]
+# Clé aléatoire d'un formulaire de points : un double envoi n'est enregistré qu'une fois.
+IDEMPOTENCY_KEY = re.compile(r'[A-Za-z0-9_-]{20,64}')
 IDEMPOTENCY_INDEX = ('CREATE UNIQUE INDEX IF NOT EXISTS unique_business_idempotency '
                      'ON ledger(business_id, idempotency_key) WHERE idempotency_key IS NOT NULL')
 
@@ -376,7 +414,10 @@ async def check_form(req, call_next):
 
 @app.middleware('http')
 async def security_headers(req, call_next):
-    response = await call_next(req)
+    return apply_security_headers(req, await call_next(req))
+
+
+def apply_security_headers(req, response):
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'DENY'
     response.headers['Referrer-Policy'] = 'same-origin'
@@ -392,6 +433,30 @@ async def security_headers(req, call_next):
     if PRODUCTION:
         response.headers['Strict-Transport-Security'] = 'max-age=31536000'
     return response
+
+
+@app.middleware('http')
+async def request_log(req, call_next):
+    # Une ligne par requête : méthode, chemin sans paramètres (ils peuvent contenir un
+    # nom ou un téléphone recherché), statut, durée et identifiant à citer au support.
+    req.state.request_id = secrets.token_hex(8)
+    started = time.perf_counter()
+    try:
+        response = await call_next(req)
+    except Exception:
+        log_request(req, 500, started)
+        raise
+    response.headers['X-Request-ID'] = req.state.request_id
+    log_request(req, response.status_code, started)
+    return response
+
+
+def log_request(req, status, started):
+    if req.url.path.startswith('/static/') or req.url.path == '/health':
+        return
+    log_event('request', logging.WARNING if status >= 500 else logging.INFO, method=req.method,
+              path=req.url.path, status=status, ms=round((time.perf_counter() - started) * 1000, 1),
+              request_id=req.state.request_id)
 
 
 app.add_middleware(SessionMiddleware, secret_key=SESSION_SECRET,
@@ -416,6 +481,25 @@ async def handle_http_error(req, exc):
         'user':await run_in_threadpool(current_user, req), 'message':str(exc.detail), 'code':exc.status_code,
         'production':PRODUCTION,
         'flash':None,'csrf':req.session.get('csrf',''), 'path':req.url.path}, status_code=exc.status_code)
+
+
+@app.exception_handler(Exception)
+async def handle_unexpected_error(req, exc):
+    # Le détail technique va dans le journal, jamais à l'écran. La page ne lit pas la
+    # base : elle s'affiche même si la base de données est indisponible.
+    reference = getattr(req.state, 'request_id', None) or secrets.token_hex(8)
+    unavailable = isinstance(exc, DB_OPERATION_ERRORS)
+    log.error('request.error', exc_info=exc, extra={'fields': {
+        'request_id': reference, 'method': req.method, 'path': req.url.path, 'type': type(exc).__name__}})
+    response = templates.TemplateResponse(req, 'error.html', {
+        'user': None, 'flash': None, 'csrf': '', 'path': req.url.path, 'production': PRODUCTION,
+        'code': 503 if unavailable else 500, 'reference': reference,
+        'message': ('Le service est momentanément indisponible. Réessayez dans un instant.' if unavailable else
+                    'Une erreur inattendue s’est produite. Avant de refaire une opération de points, '
+                    'vérifiez l’historique du client pour ne pas la compter deux fois.')},
+        status_code=503 if unavailable else 500)
+    response.headers['X-Request-ID'] = reference
+    return apply_security_headers(req, response)
 
 @app.get('/', response_class=HTMLResponse)
 def home(req:Request):
@@ -450,12 +534,50 @@ def rate_window():
     return timestamp - timestamp % AUTH_WINDOW_SECONDS
 
 
+def forwarded_hops(req):
+    return [h.strip() for h in ','.join(req.headers.getlist('x-forwarded-for')).split(',') if h.strip()]
+
+
+def client_ip(req):
+    # Adresse du visiteur pour les limites d'essais. Derrière un proxy, on lit l'adresse
+    # ajoutée par le proxy de confiance, en partant de la droite : ce que le visiteur
+    # écrit lui-même à gauche de X-Forwarded-For est ignoré.
+    if PROXY_HOPS:
+        hops = forwarded_hops(req)
+        if len(hops) >= PROXY_HOPS:
+            try:
+                return str(ipaddress.ip_address(hops[-PROXY_HOPS]))
+            except ValueError:
+                pass
+    return req.client.host if req.client else 'unknown'
+
+
 def signup_allowed(req, scope, key=''):
-    host = req.client.host if req.client else 'unknown'
+    host = client_ip(req)
     window = rate_window()
     with connection() as c:
         c.execute('DELETE FROM auth_rate_limits WHERE window_start < ?', (window,))
-        return reserve_login(c, login_bucket(f'{scope}:{host}:{key}'), window, SIGNUP_LIMITS[scope])
+        allowed = reserve_login(c, login_bucket(f'{scope}:{host}:{key}'), window, SIGNUP_LIMITS[scope])
+    if not allowed:
+        log_event('auth.rate_limited', logging.WARNING, scope=f'signup-{scope}')
+    return allowed
+
+
+def attempt_allowed(key, limit):
+    # Compte un essai dans la fenêtre de 10 minutes ; False une fois la limite atteinte.
+    with connection() as c:
+        return reserve_login(c, login_bucket(key), rate_window(), limit)
+
+
+# Essais de connexion par fenêtre de 10 minutes. La limite « account » ne dépend pas
+# de l'adresse IP : changer d'adresse à chaque essai ne donne pas d'essais en plus.
+LOGIN_LIMITS = {'ip': 80, 'ip_account': 8, 'account': 20}
+TOO_MANY_ATTEMPTS = 'Trop de tentatives. Réessayez dans quelques minutes.'
+
+
+def too_many_attempts(window):
+    return HTMLResponse(TOO_MANY_ATTEMPTS, status_code=429,
+                        headers={'Retry-After': str(max(1, window + AUTH_WINDOW_SECONDS - int(time.time())))})
 
 
 DUMMY_PASSWORD_HASH = 'pbkdf2_sha256$350000$' + '00' * 16 + '$' + '00' * 32
@@ -465,27 +587,32 @@ def login(req:Request):
     email = str(f.get('email','')).strip().lower()
     password = str(f.get('password',''))
     next_path=safe_next(str(f.get('next','')))
-    host = req.client.host if req.client else 'unknown'
-    timestamp = int(time.time())
-    window = timestamp - timestamp % AUTH_WINDOW_SECONDS
+    host = client_ip(req)
+    window = rate_window()
     ip_bucket = login_bucket(f'ip:{host}')
-    account_bucket = login_bucket(f'login:{host}:{email[:190]}')
+    ip_account_bucket = login_bucket(f'login:{host}:{email[:190]}')
+    account_bucket = login_bucket(f'account:{email[:190]}')
     with connection() as c:
         c.execute('DELETE FROM auth_rate_limits WHERE window_start < ?', (window,))
-        allowed = reserve_login(c, ip_bucket, window, 80) and reserve_login(c, account_bucket, window, 8)
+        allowed = (reserve_login(c, ip_bucket, window, LOGIN_LIMITS['ip'])
+                   and reserve_login(c, ip_account_bucket, window, LOGIN_LIMITS['ip_account'])
+                   and reserve_login(c, account_bucket, window, LOGIN_LIMITS['account']))
         if allowed:
             row = c.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
     if not allowed:
-        return HTMLResponse(
-            'Trop de tentatives. Réessayez dans quelques minutes.', status_code=429,
-            headers={'Retry-After': str(window + AUTH_WINDOW_SECONDS - timestamp)},
-        )
+        log_event('auth.rate_limited', logging.WARNING, scope='login')
+        return too_many_attempts(window)
     valid = len(password) <= 1024 and verify_password(password, row['password_hash'] if row else DUMMY_PASSWORD_HASH)
     if not row or not valid:
+        log_event('auth.login_failed', logging.WARNING)
         flash(req,'Identifiants incorrects.','error')
         return redirect('/login')
     with connection() as c:
-        c.execute('DELETE FROM auth_rate_limits WHERE bucket=? AND window_start=?', (account_bucket, window))
+        c.execute('DELETE FROM auth_rate_limits WHERE bucket IN (?,?) AND window_start=?',
+                  (ip_account_bucket, account_bucket, window))
+    # forwarded_hops : nombre d'adresses reçues (jamais les adresses). Pour un visiteur
+    # ordinaire, il doit être égal à ZIDLY_PROXY_HOPS ; sinon, ajuster ce réglage.
+    log_event('auth.login', user_id=row['id'], role=row['role'], forwarded_hops=len(forwarded_hops(req)))
     req.session.clear()
     req.session['uid'] = row['id']
     req.session['sv'] = row['session_version']
@@ -680,7 +807,8 @@ def cashier(req:Request,bid:int, q:str='', cid:int|None=Query(default=None, gt=0
             found=[dict(row) for row in c.execute('SELECT * FROM customers WHERE business_id=? ORDER BY id DESC LIMIT 8',(bid,))]
         rewards=[dict(row) for row in c.execute('SELECT * FROM rewards WHERE business_id=? AND active=1 ORDER BY cost',(bid,))]
         dishes = list(c.execute('SELECT id,name,points,price_centimes FROM dishes WHERE business_id=? AND active=1 ORDER BY name', (bid,))) if len(found) == 1 else []
-    return render(req,'cashier.html',business=b,found=found,rewards=rewards,dishes=dishes,search=q,scanned=(len(found)==1 and q.upper()==found[0]['card_code']))
+    return render(req,'cashier.html',business=b,found=found,rewards=rewards,dishes=dishes,search=q,
+                  scanned=(len(found)==1 and q.upper()==found[0]['card_code']),redeem_key=secrets.token_urlsafe(24))
 
 @app.post('/business/{bid}/customers/new')
 def add_customer(req:Request,bid:int):
@@ -753,20 +881,36 @@ def redeem_points(req:Request,bid:int):
     try: cid=int(f.get('customer_id','0')); rid=int(f.get('reward_id','0'))
     except ValueError: raise HTTPException(400,'Informations invalides.')
     back=f'/business/{bid}/cashier?cid={cid}' if cid>0 else f'/business/{bid}/cashier'
+    key=str(f.get('key',''))
+    if not IDEMPOTENCY_KEY.fullmatch(key):
+        flash(req,'Formulaire expiré : rechargez la page puis recommencez. Aucun point débité.','error')
+        return redirect(back)
+    duplicate='Cet échange était déjà enregistré : aucun point débité en double.'
     with connection() as c:
-        c.execute('BEGIN IMMEDIATE')
-        reward=c.execute('SELECT * FROM rewards WHERE id=? AND business_id=? AND active=1',(rid,bid)).fetchone()
-        if not reward:
-            c.execute('ROLLBACK');raise HTTPException(404,'Récompense introuvable.')
-        cur=c.execute('UPDATE customers SET points=points-? WHERE id=? AND business_id=? AND points>=?',
-                      (reward['cost'],cid,bid,reward['cost']))
-        if cur.rowcount!=1:
+        try:
+            c.execute('BEGIN IMMEDIATE')
+            done=c.execute('SELECT customer_id FROM ledger WHERE business_id=? AND idempotency_key=?',(bid,key)).fetchone()
+            if done:
+                c.execute('ROLLBACK')
+                if done['customer_id']!=cid: raise HTTPException(409,'Ce formulaire concerne un autre client.')
+                log_event('redeem.duplicate', business_id=bid, user_id=u['id'])
+                flash(req,duplicate); return redirect(back)
+            reward=c.execute('SELECT * FROM rewards WHERE id=? AND business_id=? AND active=1',(rid,bid)).fetchone()
+            if not reward:
+                c.execute('ROLLBACK');raise HTTPException(404,'Récompense introuvable.')
+            cur=c.execute('UPDATE customers SET points=points-? WHERE id=? AND business_id=? AND points>=?',
+                          (reward['cost'],cid,bid,reward['cost']))
+            if cur.rowcount!=1:
+                c.execute('ROLLBACK')
+                flash(req,'Points insuffisants ou client introuvable.','error')
+                return redirect(back)
+            c.execute('''INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,reward_id,reward_name,idempotency_key,created_at)
+                VALUES (?,?,?,?,?,?,?,?,?)''',(bid,cid,u['id'],'redeem',-reward['cost'],rid,reward['name'],key,now()))
+            c.execute('COMMIT')
+        except INTEGRITY_ERRORS:
+            # Deux envois simultanés : l'index unique n'en garde qu'un.
             c.execute('ROLLBACK')
-            flash(req,'Points insuffisants ou client introuvable.','error')
-            return redirect(back)
-        c.execute('INSERT INTO ledger(business_id,customer_id,actor_user_id,kind,points_delta,reward_id,created_at) VALUES (?,?,?,?,?,?,?)',
-                  (bid,cid,u['id'],'redeem',-reward['cost'],rid,now()))
-        c.execute('COMMIT')
+            flash(req,duplicate); return redirect(back)
     flash(req,f'Récompense « {reward["name"]} » utilisée : -{reward["cost"]} points.')
     return redirect(back)
 
@@ -818,7 +962,7 @@ def customer_detail(req: Request, bid: int, cid: int):
             MAX(created_at) AS last_visit FROM ledger WHERE business_id=? AND customer_id=? AND kind='earn'
             AND id NOT IN (SELECT ledger_id FROM reversals)''', (bid, cid)).fetchone()
         history = [dict(r) for r in c.execute('''SELECT l.id,l.kind,l.points_delta,l.amount_centimes,l.receipt_ref,
-            l.created_at,u.name AS actor_name,rw.name AS reward_name,r.reason
+            l.created_at,u.name AS actor_name,COALESCE(l.reward_name,rw.name) AS reward_name,r.reason
             FROM ledger l JOIN users u ON u.id=l.actor_user_id LEFT JOIN rewards rw ON rw.id=l.reward_id
             LEFT JOIN reversals r ON r.ledger_id=l.id
             WHERE l.business_id=? AND l.customer_id=? ORDER BY l.id DESC LIMIT 200''', (bid, cid))]
@@ -1030,7 +1174,7 @@ def wallet(req:Request):
 def card_history(c, cid, limit):
     # Opérations d'une carte vues par son titulaire : date, points, produits, annulation.
     rows = [dict(r) for r in c.execute('''SELECT l.id,l.kind,l.points_delta,l.amount_centimes,l.created_at,
-        rw.name AS reward_name, r.ledger_id IS NOT NULL AS reversed FROM ledger l
+        COALESCE(l.reward_name, rw.name) AS reward_name, r.ledger_id IS NOT NULL AS reversed FROM ledger l
         LEFT JOIN rewards rw ON rw.id=l.reward_id LEFT JOIN reversals r ON r.ledger_id=l.id
         WHERE l.customer_id=? ORDER BY l.id DESC LIMIT ?''', (cid, limit))]
     return attach_items(c, rows)

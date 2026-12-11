@@ -7,7 +7,7 @@
   <meta name="theme-color" content="#111714">
   <title>{% block title %}ZIDLY{% endblock %} | ZIDLY</title>
   <link rel="icon" type="image/svg+xml" href="/static/zidly-icon.svg">
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v=1.2a">
 </head>
 <body class="{{ 'has-app-shell' if user else 'is-public' }}">
 <a class="skip-link" href="#main-content">Aller au contenu</a>
@@ -69,6 +69,6 @@
 </main>
 {% if user %}<footer class="workspace-footer"><span>© ZIDLY</span><span>{{ 'Plateforme de fidélité' if production else 'Démonstration locale' }}</span></footer></div></div>
 {% else %}<footer class="public-footer">© ZIDLY · {{ 'Plateforme de fidélité' if production else 'Démonstration locale' }}{% if contact_email %} · <a href="mailto:{{ contact_email }}">Nous contacter</a>{% endif %}{% if privacy_url %} · <a href="{{ privacy_url }}">Confidentialité</a>{% endif %}</footer>{% endif %}
-<script src="/static/app.js" defer></script>
+<script src="/static/app.js?v=1.2a" defer></script>
 </body>
 </html>

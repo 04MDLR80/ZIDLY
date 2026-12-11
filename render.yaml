@@ -14,8 +14,8 @@ services:
         generateValue: true
       - key: DATABASE_URL
         sync: false
-      # Render n'atteint le service que par son proxy : faire confiance à l'en-tête
-      # X-Forwarded-For pour connaître l'adresse réelle de chaque visiteur
-      # (limites de connexion et d'inscription par visiteur, pas globales).
-      - key: FORWARDED_ALLOW_IPS
-        value: "*"
+      # Render n'atteint le service que par son proxy, qui ajoute l'adresse du visiteur
+      # à droite de X-Forwarded-For. L'application lit cette adresse-là (pas celle,
+      # falsifiable, écrite à gauche) pour les limites de connexion et d'inscription.
+      - key: ZIDLY_PROXY_HOPS
+        value: "1"

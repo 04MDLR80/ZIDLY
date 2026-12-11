@@ -7,7 +7,15 @@
 - **Espace client** : historique par carte avec les produits, et solde mis à jour en direct avec une confirmation « +N points chez … ».
 - Le formulaire « Créditer les plats » du Mode caisse passe par le même récapitulatif. Le crédit au montant est inchangé.
 
-Migration additive au démarrage : nouvelles colonnes dans `dishes` et `ledger`, nouvelle table `ledger_items`, deux index. Aucune donnée existante n’est modifiée. Sauvegardez la base Neon avant le déploiement.
+**Sécurité — lot A**
+- Limites de connexion fiables derrière Render : l’adresse du visiteur est celle ajoutée par le proxy (`ZIDLY_PROXY_HOPS=1`), plus celle qu’il peut écrire lui-même. Nouvelle limite par compte, quelle que soit l’adresse : 20 essais par tranche de 10 minutes. Le changement de mot de passe est limité à 5 essais.
+- Échange de récompense : un double clic ou un renvoi ne débite qu’une fois (clé d’idempotence), et le nom de la récompense est conservé dans l’historique même si elle est renommée.
+- Journal JSON (une ligne par requête, sans paramètres ni donnée personnelle) et événements de sécurité. Chaque réponse porte un `X-Request-ID`. Les erreurs inattendues affichent une page propre avec une référence à communiquer au support.
+- Accessibilité : animations coupées si l’appareil le demande, contour de saisie bien visible, libellé et confirmation pour l’annulation, formulaires de points protégés contre le double envoi.
+
+Après le déploiement, consultez dans les journaux l’événement `auth.login` : `forwarded_hops` doit valoir 1 pour un visiteur ordinaire. S’il vaut 2, réglez `ZIDLY_PROXY_HOPS=2`.
+
+Migration additive au démarrage : nouvelles colonnes dans `dishes` et `ledger` (dont `reward_name`), nouvelle table `ledger_items`, deux index. Aucune donnée existante n’est modifiée. Sauvegardez la base Neon avant le déploiement.
 
 # ZIDLY 1.1.0
 

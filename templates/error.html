@@ -1,2 +1,2 @@
-{% extends 'base.html' %}{% block title %}Accès impossible{% endblock %}{% block content %}
-<div class="empty-state card"><span class="eyebrow">ERREUR {{ code }}</span><h1>{{ 'Accès refusé' if code==403 else 'Page indisponible' }}</h1><p>{{ message }}</p><a class="btn btn-primary" href="/">Revenir à l'accueil</a></div>{% endblock %}
+{% extends 'base.html' %}{% block title %}{{ 'Erreur' if code >= 500 else 'Accès impossible' }}{% endblock %}{% block content %}
+<div class="empty-state card"><span class="eyebrow">ERREUR {{ code }}</span><h1>{{ 'Accès refusé' if code==403 else ('Erreur inattendue' if code >= 500 else 'Page indisponible') }}</h1><p>{{ message }}</p>{% if reference %}<p class="small muted">Référence à communiquer au support : <strong>{{ reference }}</strong></p>{% endif %}<a class="btn btn-primary" href="/">Revenir à l'accueil</a></div>{% endblock %}

@@ -1,5 +1,5 @@
 """Modules de gestion ZIDLY, sur les mêmes règles de séparation des commerces."""
-import csv, io, re, base64, binascii
+import csv, io, re, base64, binascii, logging
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlencode
@@ -10,6 +10,9 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 class Invalid(ValueError):
     """Erreur de saisie affichée en message sur le formulaire d'origine."""
+
+
+PASSWORD_CHANGE_LIMIT = 5  # essais du mot de passe actuel par compte et par fenêtre de 10 minutes
 
 
 def decode_image(raw, box, fmt):
@@ -193,6 +196,10 @@ def install(g):
         u=require(req); f=req.state.form; pw=str(f.get('new_password',''))
         if not 12<=len(pw)<=256 or pw!=f.get('confirm'):
             return refuse(req,'Nouveau mot de passe : 12 caractères minimum et confirmation identique.','/account/password')
+        # Avec une session volée, le mot de passe actuel ne peut pas être deviné sans limite.
+        if not g['attempt_allowed'](f'password:{u["id"]}', PASSWORD_CHANGE_LIMIT):
+            g['log_event']('auth.rate_limited', logging.WARNING, scope='password', user_id=u['id'])
+            return refuse(req,g['TOO_MANY_ATTEMPTS'],'/account/password')
         with connection() as c:
             row = c.execute('SELECT password_hash FROM users WHERE id=? AND session_version=?',
                             (u['id'], u['session_version'])).fetchone()
@@ -205,4 +212,5 @@ def install(g):
                                 (password_hash, u['id'], u['session_version']))
         if updated.rowcount != 1:
             raise HTTPException(409, 'La session a changé. Reconnectez-vous.')
+        g['log_event']('auth.password_changed', user_id=u['id'])
         req.session.clear(); flash(req,'Mot de passe changé. Reconnectez-vous.'); return redirect('/login')

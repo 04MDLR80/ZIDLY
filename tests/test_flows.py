@@ -95,7 +95,7 @@ def test_new_customer_claim_and_redeem():
         with sqlite3.connect(DB_PATH) as c:
             rid=c.execute('SELECT id FROM rewards WHERE business_id=1 AND cost=15').fetchone()[0]
             before=c.execute('SELECT points FROM customers WHERE id=?',(cid,)).fetchone()[0]
-        used=owner.post('/business/1/redeem',data={'csrf':token,'customer_id':cid,'reward_id':rid},follow_redirects=True)
+        used=owner.post('/business/1/redeem',data={'csrf':token,'customer_id':cid,'reward_id':rid,'key':uuid4().hex},follow_redirects=True)
         assert used.status_code==200
         with sqlite3.connect(DB_PATH) as c:
             after=c.execute('SELECT points FROM customers WHERE id=?',(cid,)).fetchone()[0]
