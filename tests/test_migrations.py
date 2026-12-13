@@ -93,6 +93,7 @@ def test_status_is_read_only(tmp_path):
 def test_status_command_line(tmp_path):
     env = {k: v for k, v in os.environ.items() if k != 'DATABASE_URL'}
     env['ZIDLY_DB_PATH'] = str(tmp_path / 'cli.sqlite3')
+    env['PYTHONIOENCODING'] = 'utf-8'  # sinon Windows écrit en cp1252 hors PowerShell
     out = subprocess.run([sys.executable, 'app.py', '--migrations'], cwd=zidly.ROOT, env=env,
                          capture_output=True, text=True, encoding='utf-8', timeout=60)
     assert out.returncode == 0, out.stderr

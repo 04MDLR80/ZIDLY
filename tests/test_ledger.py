@@ -151,6 +151,7 @@ def test_reconcile_command_exit_code(tmp_path):
               "VALUES(1,1,1,'earn',7,0,7,'2026-01-01')")
     env = {k: v for k, v in os.environ.items() if k != 'DATABASE_URL'}
     env['ZIDLY_DB_PATH'] = str(path)
+    env['PYTHONIOENCODING'] = 'utf-8'  # sinon Windows écrit en cp1252 hors PowerShell
     run = lambda: subprocess.run([sys.executable, 'app.py', '--reconcile'], cwd=zidly.ROOT, env=env,
                                  capture_output=True, text=True, encoding='utf-8', timeout=60)
     ok = run()
